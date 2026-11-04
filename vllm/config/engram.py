@@ -111,6 +111,13 @@ class EngramConfig:
     with `peer_group_size`: the same path for every engine, reachable by all of
     them and fresh per launch (e.g. under a per-job directory)."""
 
+    shared_store: str | None = None
+    """Directory through which servers on one host share a single in-memory
+    copy of each CPU-offloaded table. Servers that set the same directory and
+    load the same checkpoint map one memfd per table instead of each pinning
+    its own; the copy is freed when the last of them exits. Requires
+    cpu_offload, and none of use_thp, dp_shared_memory or peer_group_size."""
+
     @model_validator(mode="after")
     def _validate_shared_memory(self) -> Self:
         if self.dp_shared_memory and not self.cpu_offload:
@@ -139,6 +146,16 @@ class EngramConfig:
         ):
             raise ValueError(
                 "peer_group_size does not support dp_shared_memory or use_thp"
+            )
+        if self.shared_store is not None and (
+            not self.cpu_offload
+            or self.use_thp
+            or self.dp_shared_memory
+            or self.peer_group_size
+        ):
+            raise ValueError(
+                "shared_store requires cpu_offload=True, use_thp=False, "
+                "dp_shared_memory=False and peer_group_size=0"
             )
         return self
 
@@ -193,6 +210,7 @@ class EngramConfig:
                 self.cpu_offload
                 and not self.use_thp
                 and not self.peer_group_size
+                and self.shared_store is None
                 and parallel_config.data_parallel_size > 1
                 and not parallel_config.enable_elastic_ep
                 and (
@@ -203,6 +221,11 @@ class EngramConfig:
 
     def verify_parallel_config(self, parallel_config: "ParallelConfig") -> None:
         """Reject unsupported embedding parallel topologies."""
+        if self.shared_store is not None and parallel_config.data_parallel_size > 1:
+            raise ValueError(
+                "shared_store is for separate single-replica servers; use "
+                "dp_shared_memory with data_parallel_size > 1."
+            )
         if self.dp_shared_memory:
             if parallel_config.data_parallel_size <= 1:
                 raise ValueError("dp_shared_memory requires data_parallel_size > 1.")
@@ -249,8 +272,8 @@ class EngramConfig:
 
     def compile_factors(self) -> CompileFactors:
         """Hash settings that affect embedding execution and graph structure."""
-        # The store only matters at startup; a per-launch path must not
-        # invalidate the compile cache.
+        # Startup-only settings: a per-launch store path or where a table's host
+        # memory comes from must not invalidate the compile cache.
         return get_compile_factors(
-            self, {"peer_group_store", "peer_group_rdma_inflight"}
+            self, {"peer_group_store", "peer_group_rdma_inflight", "shared_store"}
         )

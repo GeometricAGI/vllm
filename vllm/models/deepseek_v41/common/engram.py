@@ -54,6 +54,11 @@ from vllm.model_executor.layers.linear import ColumnParallelLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.models.deepseek_v41.common.engram_store import (
+    NodeSharedEngramStorage,
+    engram_head_shard,
+    register_host_memory,
+)
 from vllm.models.deepseek_v41.common.ops.query_quant import (
     can_fuse_query_quant,
     mxfp8_scale_bytes,
@@ -503,15 +508,8 @@ def _engram_head_shard_weight_loader(
     *,
     max_copy_bytes: int | None = None,
 ) -> None:
-    """Load this rank's complete head buckets. ue8m0 scales arrive as
-    float8_e8m0fnu; keep the raw bytes (the param stores uint8)."""
-    part_rows = param.shape[0]
-    if loaded_weight.dtype == torch.float8_e8m0fnu:
-        loaded_weight = loaded_weight.view(torch.uint8)
-    shard = loaded_weight.narrow(0, param.engram_vocab_start, part_rows)
-    assert shard.shape == param.shape, (
-        f"engram shard {tuple(shard.shape)} does not fit param {tuple(param.shape)}"
-    )
+    """Load this rank's complete head buckets."""
+    shard = engram_head_shard(param, loaded_weight)
     if (
         max_copy_bytes is not None
         and param.is_cuda
@@ -520,7 +518,7 @@ def _engram_head_shard_weight_loader(
     ):
         # PyTorch may stage CPU-to-strided-CUDA copies in device memory.
         rows = max(1, max_copy_bytes // (param.shape[1] * param.element_size()))
-        for first in range(0, part_rows, rows):
+        for first in range(0, param.shape[0], rows):
             part = slice(first, first + rows)
             param.data[part].copy_(shard[part])
     else:
@@ -990,25 +988,13 @@ def _allocate_huge_page_storage(num_bytes: int) -> torch.Tensor | None:
     owner = np.frombuffer(mapping, dtype=np.uint8)
     # Fault the pages in before CUDA pins them, so they can be huge.
     owner[:: mmap.PAGESIZE] = 0
-    tensor = torch.from_numpy(owner)
-    pointer = tensor.data_ptr()
-    result = torch.cuda.cudart().cudaHostRegister(pointer, num_bytes, 0)
-    if result.value != 0:
+    try:
+        return register_host_memory(owner, mapping)
+    except RuntimeError as exc:
         logger.warning(
-            "Engram cudaHostRegister failed (%s); using pinned memory.", result
+            "Engram huge-page registration failed (%s); using pinned memory.", exc
         )
         return None
-    # Tensor views retain owner; its finalizer retains mapping until unregister.
-    finalizer = weakref.finalize(
-        owner, DPSharedEngramStorage._unregister, mapping, pointer
-    )
-    finalizer.atexit = False  # type: ignore[misc]
-    if not tensor.is_pinned():
-        logger.warning(
-            "CUDA did not recognize Engram registration; using pinned memory."
-        )
-        return None
-    return tensor
 
 
 class ParallelEngramEmbedding(nn.Module):
@@ -1024,7 +1010,7 @@ class ParallelEngramEmbedding(nn.Module):
     _weight_loader: Callable[[nn.Parameter, torch.Tensor], None] = staticmethod(
         _engram_head_shard_weight_loader
     )
-    _shared_memory: DPSharedEngramStorage | None = None
+    _shared_memory: DPSharedEngramStorage | NodeSharedEngramStorage | None = None
     _packed: torch.Tensor | None = None
     packed_fp4: bool = False
 
@@ -1038,6 +1024,8 @@ class ParallelEngramEmbedding(nn.Module):
         dp_shared_memory: bool = False,
         use_thp: bool = False,
         packed_fp4: bool = False,
+        shared_store: str | None = None,
+        store_identity: dict[str, object] | None = None,
     ) -> None:
         super().__init__()
         assert head_sizes and all(size > 0 for size in head_sizes)
@@ -1048,6 +1036,8 @@ class ParallelEngramEmbedding(nn.Module):
         self.cpu_offload = cpu_offload
         self.dp_shared_memory = dp_shared_memory
         self.use_thp = use_thp
+        self.shared_store = shared_store
+        self.store_identity = store_identity
         self.dp_size = get_engram_dp_size()
         if dp_shared_memory:
             if not cpu_offload:
@@ -1143,6 +1133,8 @@ class ParallelEngramEmbedding(nn.Module):
                 / 1024**3,
                 "per rank"
                 if self._shared_memory is None
+                else f"shared across servers via {self.shared_store}"
+                if isinstance(self._shared_memory, NodeSharedEngramStorage)
                 else "shared across DP replicas via "
                 + (
                     ("HIP VMM" if current_platform.is_rocm() else "cuMem")
@@ -1204,6 +1196,25 @@ class ParallelEngramEmbedding(nn.Module):
             self._shared_memory = storage
             self._weight_loader = storage.load_weight
             return storage.weight, storage.weight_scale_inv
+        if self.shared_store is not None:
+            assert self.store_identity is not None
+            node_storage = NodeSharedEngramStorage(
+                self.shared_store,
+                {
+                    **self.store_identity,
+                    "rows": [self.vocab_start_idx, self.vocab_end_idx],
+                    "dim": self.dim,
+                    "block_size": self.block_size,
+                    "packed_fp4": self.packed_fp4,
+                },
+                self.part_num_embeddings,
+                self.dim,
+                self.block_size,
+                self.packed_fp4,
+            )
+            self._shared_memory = node_storage
+            self._weight_loader = node_storage.load_weight
+            return node_storage.weight, node_storage.weight_scale_inv
         # pin_memory rounds up to a power of two. ROCm pins huge pages either way.
         if self.use_thp or current_platform.is_rocm():
             weight_bytes = self.part_num_embeddings * self.row_bytes
@@ -1743,7 +1754,9 @@ class Engram(nn.Module):
         # Named ``embed_tokens`` so the checkpoint's ``engram.embed.weight``
         # survives the mapper's ``embed.weight`` -> ``embed_tokens.weight``
         # suffix rule.
-        self.embed_tokens = self._create_embedding(layout, layer_hash_index)
+        self.embed_tokens = self._create_embedding(
+            layout, layer_hash_index, f"{prefix}.embed_tokens"
+        )
         n_hash_cols = (layout.max_ngram_size - 1) * layout.n_heads
         self.wkv = self._create_wkv(
             n_hash_cols * layout.head_dim, quant_config, f"{prefix}.wkv"
@@ -1777,10 +1790,14 @@ class Engram(nn.Module):
         )
 
     def _create_embedding(
-        self, layout: EngramLayout, layer_hash_index: int
+        self, layout: EngramLayout, layer_hash_index: int, prefix: str
     ) -> ParallelEngramEmbedding:
-        engram_config = get_current_vllm_config().engram_config
+        vllm_config = get_current_vllm_config()
+        engram_config = vllm_config.engram_config
         assert engram_config is not None
+        store_identity = None
+        if engram_config.shared_store is not None:
+            store_identity = self._store_identity(vllm_config, prefix)
         return ParallelEngramEmbedding(
             layout.num_embeddings[layer_hash_index],
             layout.head_dim,
@@ -1789,7 +1806,36 @@ class Engram(nn.Module):
             dp_shared_memory=bool(engram_config.dp_shared_memory),
             use_thp=engram_config.use_thp,
             packed_fp4=layout.packed_fp4,
+            shared_store=engram_config.shared_store,
+            store_identity=store_identity,
         )
+
+    @staticmethod
+    def _store_identity(vllm_config: VllmConfig, prefix: str) -> dict[str, object]:
+        """What makes this layer's table the same across servers sharing it."""
+        from vllm.model_executor.model_loader import (
+            _LOAD_FORMAT_TO_MODEL_LOADER,
+            DefaultModelLoader,
+        )
+
+        load_format = vllm_config.load_config.load_format
+        # Other loaders (dummy, sharded_state, ...) write parameters directly
+        # rather than through NodeSharedEngramStorage.load_weight, which would
+        # fault on the read-only shared mapping.
+        if _LOAD_FORMAT_TO_MODEL_LOADER.get(load_format) is not DefaultModelLoader:
+            raise ValueError(
+                f"Engram shared_store cannot be used with load_format={load_format!r}"
+            )
+        model_config = vllm_config.model_config
+        return {
+            "model": model_config.model,
+            "revision": model_config.revision,
+            "layer": prefix,
+            "tp": [
+                get_tensor_model_parallel_rank(),
+                get_tensor_model_parallel_world_size(),
+            ],
+        }
 
     def _init_staging(self, max_tokens: int, head_dim: int) -> None:
         # Persistent storage keeps lookup addresses stable across graph replays.
