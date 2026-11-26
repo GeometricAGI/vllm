@@ -7,7 +7,7 @@ with a hash unit finer than the block.
 Every turn caches its prompt tail in a fresh block per cacheable group and
 leaves the previous turn's tail cached. Sending the turns round-robin over
 more chats than in-flight slots makes those superseded tails more recently
-used than the tails the next requests need.
+used than the tails the next requests need, so the pool evicts them first.
 """
 
 from collections import deque
@@ -291,9 +291,6 @@ def test_back_to_back_turns_hit():
     chats.assert_later_turns_hit()
 
 
-@pytest.mark.xfail(
-    strict=True, reason="the superseded tail is the more recently used one"
-)
 def test_live_tail_outlives_superseded_tail():
     """Under pressure the pool gives up a tail a later turn has extended
     before a tail whose chat has not continued yet."""
@@ -319,14 +316,7 @@ def test_live_tail_outlives_superseded_tail():
     [
         # Room for a superseded tail next to every live one.
         pytest.param(500, id="two-tails-per-chat"),
-        pytest.param(
-            300,
-            id="one-tail-per-chat",
-            marks=pytest.mark.xfail(
-                strict=True,
-                reason="superseded tails outlive the tails the next turns need",
-            ),
-        ),
+        pytest.param(300, id="one-tail-per-chat"),
     ],
 )
 def test_interleaved_turns_hit(num_blocks: int):
@@ -336,3 +326,32 @@ def test_interleaved_turns_hit(num_blocks: int):
     chats = _Chats(scheduler)
     chats.run(INTERLEAVED)
     chats.assert_later_turns_hit()
+
+
+def test_tail_two_requests_branch_from_keeps_its_place():
+    """A tail that a second request resumes from is a shared prefix, not a
+    superseded turn, and is evicted in its usual order."""
+    scheduler = _create_scheduler(num_blocks=64)
+    pool = scheduler.kv_cache_manager.block_pool
+    chats = _Chats(scheduler)
+    chats.run([(0, 0), (0, 1)], concurrency=1)
+    assert len(pool._superseded_free_blocks) == NUM_CACHEABLE_GROUPS
+
+    # Another continuation of the opening.
+    branch = list(chats.histories[0][:OPENING_TOKENS]) + [7] * 20
+    sampling_params = SamplingParams(max_tokens=1, ignore_eos=True)
+    sampling_params.update_from_generation_config({}, eos_token_id=100)
+    request = Request(
+        request_id="branch",
+        prompt_token_ids=branch,
+        sampling_params=sampling_params,
+        pooling_params=None,
+        block_hasher=chats.block_hasher,
+    )
+    scheduler.add_request(request)
+    scheduler.schedule()
+    assert request.prefill_stats is not None
+    hit_tokens = (OPENING_TOKENS - 1) // HASH_UNIT * HASH_UNIT
+    assert request.prefill_stats.num_cached_tokens == hit_tokens
+    assert not pool._superseded_block_ids
+    assert not pool._superseded_free_blocks
