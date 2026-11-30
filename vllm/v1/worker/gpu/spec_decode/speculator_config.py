@@ -334,6 +334,9 @@ _CONFIG_BY_TARGET_MODEL_TYPE: dict[str, dict[str, str]] = {
         "deepseek_v41": (
             "vllm.models.deepseek_v41.dfly_config.DeepseekV41DFlySpeculatorConfig"
         ),
+        "glm5_next_text": (
+            "vllm.models.glm5next.common.dfly_config.Glm5NextDFlySpeculatorConfig"
+        ),
     },
 }
 
