@@ -39,6 +39,7 @@ from vllm.models.deepseek_v41.quant_config import DeepseekV4FP8Config
 from vllm.utils.math_utils import next_power_of_2, round_up
 from vllm.v1.attention.ops.flashmla import flash_mla_sparse_fwd
 
+from .flashmla import DeepseekV4FlashMLAAttention
 from .model import DeepseekV4DecoderLayer
 from .ops.dfly import dfly_block_attention
 
@@ -98,7 +99,8 @@ class DFlyContext(nn.Module):
             sm_scale=dim**-0.5,
             attn_sink=sink,
         )
-        out = result[0] if isinstance(result, tuple) else result
+        # The fork's FlashMLA returns [out, max_logits, lse].
+        out = result[0] if isinstance(result, (tuple, list)) else result
         alive = (indices >= 0).any(-1).unsqueeze(-1)
         return torch.where(alive, out[:, :heads], 0)
 
@@ -206,6 +208,10 @@ class DFlyAttention(DFlyMLA):
 
 
 class DFlyDecoderLayer(DeepseekV4DecoderLayer):
+    # The parent's attention is replaced below. SM100's default mega attention
+    # permutes FP8 wq_b scales that the BF16 draft layers do not have.
+    select_attn_cls = staticmethod(lambda _vllm_config: DeepseekV4FlashMLAAttention)
+
     def __init__(
         self,
         vllm_config: VllmConfig,

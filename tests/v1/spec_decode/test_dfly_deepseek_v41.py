@@ -24,13 +24,17 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+# SM100 FlashMLA sparse attention takes only 64 or 128 query heads.
+HEADS = 64
+
+
 @pytest.fixture
 def checkpoint_configs(tmp_path):
     text = dict(
         vocab_size=256,
         hidden_size=128,
         num_hidden_layers=40,
-        num_attention_heads=8,
+        num_attention_heads=HEADS,
         num_key_value_heads=1,
         head_dim=512,
         qk_rope_head_dim=64,
@@ -246,7 +250,7 @@ def test_attentive_correction_matches_causal_block_reference(
                 param.fill_(1)
             else:
                 param.normal_(0, 0.05)
-        batch, width, heads, hidden_size = 2, 6, 8, 128
+        batch, width, heads, hidden_size = 2, 6, HEADS, 128
         hidden = torch.randn(batch, width, hidden_size)
         embeddings = torch.randn_like(hidden)
         positions = torch.arange(width)[None] + torch.tensor([[1000], [7]])
