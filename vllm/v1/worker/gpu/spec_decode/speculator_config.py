@@ -257,7 +257,7 @@ class DraftModelSpeculatorConfig(SpeculatorConfig):
     @classmethod
     def draft_hf_overrides(
         cls, spec: "SpeculativeConfig"
-    ) -> "dict[str, Any] | Callable[[PreTrainedConfig], PreTrainedConfig] | None":
+    ) -> "dict[str, Any] | Callable[[PreTrainedConfig], PreTrainedConfig]":
         """The hf_overrides of the draft's model config."""
         from vllm.config import SpeculativeConfig
 
@@ -399,7 +399,9 @@ def get_method_config_class(spec_config: "SpeculativeConfig") -> type[Speculator
         method = "draft_model"
     if method not in _CONFIG_BY_METHOD:
         raise ValueError(f"Unsupported speculative method: '{method}'")
-    config_cls = resolve_obj_by_qualname(_CONFIG_BY_METHOD[method])
+    config_cls: type[SpeculatorConfig] = resolve_obj_by_qualname(
+        _CONFIG_BY_METHOD[method]
+    )
     target_configs = _CONFIG_BY_TARGET_MODEL_TYPE.get(method)
     target = spec_config.target_model_config
     if target_configs is None or target is None:
