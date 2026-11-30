@@ -12,5 +12,6 @@ def needs_mtp_hidden_buffer(spec_config: SpeculativeConfig | None) -> bool:
     return (
         spec_config is not None
         and (spec_config.use_eagle() or spec_config.uses_draft_model())
+        and spec_config.speculator_config.uses_target_hc_residual
         and not spec_config.use_dspark()
     )

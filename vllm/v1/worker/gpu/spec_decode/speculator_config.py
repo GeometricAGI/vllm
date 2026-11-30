@@ -329,7 +329,13 @@ _CONFIG_BY_METHOD: dict[str, str] = {
 # Methods whose draft config depends on the target model family, keyed by the
 # target's text model type: their checkpoints need a model-specific transform
 # before the draft's architecture can be inspected.
-_CONFIG_BY_TARGET_MODEL_TYPE: dict[str, dict[str, str]] = {"dfly": {}}
+_CONFIG_BY_TARGET_MODEL_TYPE: dict[str, dict[str, str]] = {
+    "dfly": {
+        "deepseek_v41": (
+            "vllm.models.deepseek_v41.dfly_config.DeepseekV41DFlySpeculatorConfig"
+        ),
+    },
+}
 
 # Custom speculative methods' configs (or their qualified names), by name.
 _CUSTOM_CONFIGS: dict[str, "type[SpeculatorConfig] | str"] = {}
