@@ -21,7 +21,7 @@ from vllm.v1.worker.gpu.spec_decode.eagle.utils import (
 )
 
 from .dfly import DFlyDeepseekV41DraftModel, DFlyQuantConfig
-from .ops.dfly import gather_dfly_context, map_dfly_replay_rows
+from .ops.dfly import DFLY_KV_RECORDS, gather_dfly_context, map_dfly_replay_rows
 
 logger = init_logger(__name__)
 
@@ -94,12 +94,17 @@ class DFlyTargetContext:
     def validate_storage(self):
         assert self.tables is not None
         for source, tables in zip(self.sources, self.tables):
-            for cache, (_, block_size) in zip(
+            for cache, records, (_, block_size) in zip(
                 (source._compressed_kv_cache(), source.swa_cache_layer.kv_cache),
+                # nvfp4_ds_mla stores only the compressed cache as NVFP4.
+                (DFLY_KV_RECORDS, (528, 584)),
                 tables,
             ):
-                if cache.dtype != torch.uint8 or cache.shape[-1] not in (528, 584):
-                    raise ValueError("DFly2 requires FP8 DeepSeek-V4/V4.1 target KV")
+                if cache.dtype != torch.uint8 or cache.shape[-1] not in records:
+                    raise ValueError(
+                        "DFly2 requires packed DeepSeek-V4/V4.1 target KV, got "
+                        f"{cache.shape[-1]}-byte records"
+                    )
                 # The gather maps a position to its block with the block table,
                 # so a cache block must hold one block table entry's tokens.
                 if cache.dim() != 3 or cache.shape[1] != block_size:

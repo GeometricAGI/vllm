@@ -6,6 +6,11 @@ import torch
 
 from vllm.triton_utils import tl, tldevice, triton
 
+# Per-token bytes of the packed records the context gather decodes: V4.1 NVFP4
+# (compressed caches only), V4.1 MXFP8 and V4 FP8 (see deepseek_v41's
+# cache_utils).
+DFLY_KV_RECORDS = (288, 528, 584)
+
 
 @triton.jit
 def _block_attention(
@@ -186,7 +191,19 @@ def _gather_context(
     page = cache + block.to(tl.int64) * CACHE_STRIDE
     slot = position % CACHE_BLOCK
     dim = tl.arange(0, 512)
-    if RECORD == 528:
+    if RECORD == 288:
+        # V4.1 NVFP4: e2m1 pairs (even element in the low nibble), then one
+        # e4m3 scale per 16 dims. A nibble placed as fp16 bits reads as
+        # e2m1 * 2^-14, as in dequantize_and_gather_k_cache.
+        data = page + slot * 288
+        packed = tl.load(data + dim // 2, valid, other=0).to(tl.int32)
+        nibble = tl.where(dim % 2 == 0, packed & 0xF, packed >> 4)
+        bits = ((nibble & 7) << 9) | ((nibble & 8) << 12)
+        value = bits.to(tl.int16).to(tl.float16, bitcast=True).to(tl.float32)
+        scale = tl.load(data + 256 + dim // 16, valid, other=0)
+        scale = scale.to(tl.float8e4nv, bitcast=True).to(tl.float32) * 16384.0
+        result = value * scale
+    elif RECORD == 528:
         data = page + slot * 528
         scale = tl.load(data + 512 + dim // 32, valid, other=127)
         value = tl.load(data + dim, valid, other=0).to(tl.float8e4nv, bitcast=True)
@@ -253,8 +270,8 @@ def gather_dfly_context(
     With `query_width`, also initialize query indices and clear index padding;
     the draft attention writes the query KV before reading it.
     """
-    if cache.dtype != torch.uint8 or cache.shape[-1] not in (528, 584):
-        raise ValueError("DFly2 requires the FP8 DeepSeek-V4/V4.1 KV record")
+    if cache.dtype != torch.uint8 or cache.shape[-1] not in DFLY_KV_RECORDS:
+        raise ValueError("DFly2 requires a packed DeepSeek-V4/V4.1 KV record")
     assert output.shape[-1] == 512 and output.stride(-1) == 1
     assert output.stride(1) == 512 and indices.stride(1) == 1
     assert topk.stride(1) == 1 and block_table.stride(1) == 1

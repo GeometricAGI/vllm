@@ -220,7 +220,7 @@ def test_all_padding_batch_without_mrope():
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="NVIDIA DFly2 KV layout")
-@pytest.mark.parametrize("record", [528, 584])
+@pytest.mark.parametrize("record", [288, 528, 584])
 @pytest.mark.parametrize("large_offset", [False, True])
 @pytest.mark.parametrize("replay", [False, True])
 def test_dsv41_context_excludes_rejected_and_inactive_tokens(
@@ -244,17 +244,42 @@ def test_dsv41_context_excludes_rejected_and_inactive_tokens(
     )
     cache = storage.as_strided((2, block_size, record), (stride, record, 1))
     torch.manual_seed(42)
-    latent = torch.randn(32, 512, device=device, dtype=torch.bfloat16)
-    quantize_and_insert_k_cache(
-        latent,
-        cache,
-        torch.arange(32, device=device),
-        block_size=block_size,
-        bytes_per_token=record,
-    )
+    if record == 288:
+        # No standalone NVFP4 insert exists: write random e2m1 codes and
+        # finite e4m3 scales straight into the records.
+        cache[..., :256] = torch.randint(
+            0, 256, (2, block_size, 256), device=device, dtype=torch.uint8
+        )
+        cache[..., 256:] = (
+            torch.rand(2, block_size, 32, device=device)
+            .to(torch.float8_e4m3fn)
+            .view(torch.uint8)
+        )
+    else:
+        latent = torch.randn(32, 512, device=device, dtype=torch.bfloat16)
+        quantize_and_insert_k_cache(
+            latent,
+            cache,
+            torch.arange(32, device=device),
+            block_size=block_size,
+            bytes_per_token=record,
+        )
     before = cache.clone()
-    # Decode the two record formats independently of the gather kernel.
-    if record == 528:
+    # Decode the record formats independently of the gather kernel.
+    if record == 288:
+        e2m1 = torch.tensor(
+            [0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6],
+            device=device,
+        )
+        packed = before[:, :, :256].long()
+        codes = torch.stack((packed & 0xF, packed >> 4), -1).flatten(-2)
+        scales = before[:, :, 256:].contiguous().view(torch.float8_e4m3fn).float()
+        expected = (
+            (e2m1[codes] * scales.repeat_interleave(16, -1))
+            .to(torch.bfloat16)
+            .reshape(32, 512)
+        )
+    elif record == 528:
         fp8 = before[:, :, :512].contiguous().view(torch.float8_e4m3fn).float()
         scales = torch.exp2(before[:, :, 512:].float() - 127).repeat_interleave(32, -1)
         expected = (fp8 * scales).to(torch.bfloat16).reshape(32, 512)
