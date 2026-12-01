@@ -79,6 +79,15 @@ arithmetic.
 | Engine, greedy, single requests (split-V cluster path) | 12/12 identical |
 | Engine, 192 × 10K-token prompts at 48 in flight (mixed batches) | Agreement with baseline equals the baseline's own run-to-run agreement (about 22/192 identical answers, 31% shared prefix). No errors or NaNs; acceptance 2.23–2.25 per step. |
 
+Further engine checks, same day:
+
+| Test | Result |
+|---|---|
+| Batches mixing prefill with decoding, async scheduling off (a deterministic schedule), 48 prompts, scored against a single-request no-MTP reference | Token 1 matches the reference 35/48 off, 37/48 on; the first 16 tokens match 14/48 off, 18/48 on. Every baseline variant measured fell in the same range (36–40 and 9–18). Long-batch decode 7.0 s → 5.8 s. |
+| 96 real 10K-token prompts, chat template, greedy | No empty or degenerate answers in either arm |
+| Preemption: 64 × 10K-token prompts, thinking on, cache cut to 40% of memory | 2–3 preemptions per arm; all 64 answers non-empty and non-degenerate; every thinking block closed |
+| Golden suite: 172 items (AIME 2024/2025, MMLU-Pro), thinking on, temperature 1.0, up to 32K new tokens, two rounds with the GPUs swapped | Round 1: 141 off / 146 on. Round 2: 142 / 143. `paired_screen` verdict not significant both times (p = 0.27, 1.0). No errors, NaNs or tracebacks; the same acceptance. |
+
 Throughput on the 10K-in/1K-out search load (FP8 KV, FlashInfer, 16K step, prefix caching off in
 both arms, same image; flag off on GPU 0, on on GPU 1, which ran at identical speed in the identity
 runs):
@@ -109,4 +118,4 @@ decode kernel gives about 8% end to end.
   about 430 MiB each.
 - **Output-only replay.** A ReplaySSM-style kernel that writes the state only on flush is possible;
   it would not be bit-exact.
-- **Longer runs.** No soak longer than the 35-minute campaign, and no test on B300.
+- **B300.** Not tested; the box is shared, so it needs Deano's agreement. The longest load so far is the two golden rounds, about 45 minutes each of decode-heavy reasoning.
