@@ -1,7 +1,9 @@
-# GDN MTP decode with deferred state commit (prototype)
+# GDN MTP decode with deferred state commit
 
-A standalone prototype, built next to a verbatim copy of the current kernel so the two can be
-compared bit for bit. It is not wired into vLLM yet; see "Integration" below.
+This directory holds the standalone prototype (built next to a verbatim copy of the current
+kernel). The integrated version is `vllm/model_executor/layers/mamba/ops/gdn_deferred_commit.{cu,py}`,
+enabled with `VLLM_GDN_DEFERRED_STATE_COMMIT=1` and tested by
+`tests/kernels/fla/test_gdn_deferred_commit.py`; see "Integration" below.
 
 ## Why
 
@@ -49,25 +51,58 @@ about 2.4 tokens accepted per step, and 8 layers' states rotated so they are not
 Both kernels run near the card's memory bandwidth. The gain is the traffic removed, not faster
 arithmetic.
 
-## Integration (not done)
+## Integration
 
-1. **Replay buffers in the cache spec.** They are per layer and indexed by the request's state
-   block, so they belong in the GDN layer's Mamba state shapes (allocated per block, moved with
-   it), not in side tensors.
-2. **Batches with prefills.** The fused CUDA kernel runs only for pure spec-decode batches. Other
-   batches use the Triton `fused_sigmoid_gating_delta_rule_update`, which expects the current
-   layout. Either materialise first (about 170 µs per layer at 48 requests, about 8 ms per mixed
-   step), or, better, send the spec decodes of a mixed batch through the fused kernel too.
-3. **Prefix caching (align mode).** The block-boundary copies in `vllm/v1/worker/mamba_utils.py`
-   read `slot[accepted - 1]`. Either materialise before them, or allow deferred mode only with
-   prefix caching off. The 10K-prompt workload measured the same throughput with prefix caching
-   off.
-4. **Fewer state slots (follow-up).** Once nothing reads `slot[1..T-1]`, `num_speculative_blocks`
-   can go to 0, as upstream ReplaySSM does for Mamba2. That frees 3 of the 4 state blocks per
-   request (about 430 MiB per request for Qwen3.8-27B), which is room for more concurrent
-   requests.
-5. **Output-only replay (follow-up, not bit-exact).** The delta rule is linear in the checkpoint
-   state, so each output is `S0^T w_t + c_t`, where `w_t` and `c_t` come from the buffered inputs
-   alone. A ReplaySSM-style kernel could then read the checkpoint once per step and write it only
-   on flush, every B tokens. Its arithmetic order differs from the sequential kernel, so it needs
-   a quality check rather than a bit-exact one.
+**What changed**
+
+- **Layer.** `qwen_gdn_linear_attn.py` calls the deferred decode on pure spec-decode batches. Batches
+  with prefills keep the Triton path, with `materialize` before it (it writes the accepted state into
+  `slot[accepted - 1]`) and `save_drafts` after it. Every step leaves the same layout: slot[0] holds
+  the state after the always-accepted token, and slot[1] holds the drafts' inputs. Storing the drafts
+  in slot[1] costs no extra memory. A buffer indexed by block would not fit: the state pool spans
+  the whole hybrid cache.
+- **Build.** The kernels compile as a torch extension on first use (about 45 s, cached in
+  `VLLM_GDN_DEFERRED_COMMIT_BUILD_DIR`). A release that runs upstream's precompiled `_C` therefore
+  stays unchanged. The build uses the fused kernel's flags (`--use_fast_math`).
+- **Refused at startup:**
+  - prefix caching ('align' mode, whose checkpoints read the per-position slots);
+  - a bfloat16 state (the fused kernel rounds it after every position, which a replay cannot
+    reproduce);
+  - more than 4 draft tokens.
+
+**Tests, 2026-12-01, RTX PRO 6000, Qwen3.8-27B W4A4, MTP 3**
+
+| Test | Result |
+|---|---|
+| Kernel, against upstream's own `_C` op, with the checkpoint's A_log, dt_bias and norm weight (bf16 in the checkpoint) | 37 tests bit-exact: MTP 1–4, 1–64 requests, CUDA-graph padding, fallback steps, all head ratios, gates and dtypes. The fork's 118 fused-kernel tests also pass. |
+| Engine, greedy, same GPU, 48 requests prefilled in one step then pure decode | 48/48 sequences identical to baseline, decode 6.5 s → 4.9 s |
+| Engine, greedy, single requests (split-V cluster path) | 12/12 identical |
+| Engine, 192 × 10K-token prompts at 48 in flight (mixed batches) | Agreement with baseline equals the baseline's own run-to-run agreement (about 22/192 identical answers, 31% shared prefix). No errors or NaNs; acceptance 2.23–2.25 per step. |
+
+Throughput on the 10K-in/1K-out search load (FP8 KV, FlashInfer, 16K step, prefix caching off in
+both arms, same image; flag off on GPU 0, on on GPU 1, which ran at identical speed in the identity
+runs):
+
+| Concurrency | Off (tok/s) | On (tok/s) | Gain | TPOT p50, off → on |
+|---|---|---|---|---|
+| 16 | 8,402 | 8,969 | +6.7% | 21.6 → 19.6 ms |
+| 32 | 9,441 | 10,279 | +8.9% | 34.7 → 31.7 ms |
+| 48 | 10,113 | 10,959 | +8.4% | 51.6 → 47.7 ms |
+| 64 | 9,980 | 10,808 | +8.3% | 61.9 → 57.1 ms |
+| 96 | 10,069 | 10,813 | +7.4% | 62.4 → 57.5 ms |
+
+1,590 requests per arm with no failures. Most of this load is prompt processing, so a 2.4× faster
+decode kernel gives about 8% end to end.
+
+**Not done**
+
+- **Run-to-run reproducibility.** Baseline greedy output is not reproducible once requests reuse
+  batch rows: the same batch run second in one engine matched 0/48, diverging at token 1–4, but
+  48/48 when it was the first workload. One deferred run diverged likewise (43/48). This looks
+  pre-existing and is not explained yet.
+- **Prefix caching.** Supporting it would mean materialising before the align-mode block copies.
+- **Fewer state slots.** `num_speculative_blocks = 0` would free 3 of the 4 state blocks per request,
+  about 430 MiB each.
+- **Output-only replay.** A ReplaySSM-style kernel that writes the state only on flush is possible;
+  it would not be bit-exact.
+- **Longer runs.** No soak longer than the 35-minute campaign, and no test on B300.
