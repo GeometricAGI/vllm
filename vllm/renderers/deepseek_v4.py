@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.inputs import TextPrompt, TokensPrompt
 from vllm.logger import init_logger
@@ -22,7 +21,11 @@ from vllm.tokenizers.deepseek_v41_encoding import (
     thinking_end_token,
     thinking_start_token,
 )
-from vllm.tokenizers.prefix_token_cache import PrefixTokenCache, unsafe_reason
+from vllm.tokenizers.prefix_token_cache import (
+    PrefixTokenCache,
+    make_prefix_token_store,
+    unsafe_reason,
+)
 from vllm.utils.async_utils import make_async
 
 from .base import BaseRenderer
@@ -149,15 +152,15 @@ class DeepseekV41Renderer(DeepseekV4Renderer):
         super().__init__(config, tokenizer)
 
         self._prefix_token_cache: PrefixTokenCache | None = None
-        budget_mb = envs.VLLM_PREFIX_TOKEN_CACHE_MB
-        if budget_mb > 0 and tokenizer is not None:
+        store = make_prefix_token_store()
+        if store is not None and tokenizer is not None:
             backend = tokenizer.backend_tokenizer
             reason = unsafe_reason(backend, _V41_BOUNDARY_TOKENS)
             if reason is not None:
                 logger.warning("Prefix token cache disabled: %s", reason)
             else:
                 self._prefix_token_cache = PrefixTokenCache(
-                    backend, _V41_BOUNDARY_TOKENS, budget_mb * 2**20
+                    backend, _V41_BOUNDARY_TOKENS, store
                 )
 
     def _tokenize_prompt(

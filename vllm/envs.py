@@ -287,6 +287,7 @@ if TYPE_CHECKING:
     VLLM_ENABLE_RESPONSES_API_STORE: bool = False
     VLLM_ENABLE_COHERE_API: bool = False
     VLLM_PREFIX_TOKEN_CACHE_MB: int = 0
+    VLLM_PREFIX_TOKEN_CACHE_TTL_S: int = 1800
     VLLM_HAS_FLASHINFER_CUBIN: bool = False
     VLLM_ROCM_FP8_MFMA_PAGE_ATTN: bool = False
     VLLM_ALLREDUCE_USE_SYMM_MEM: bool = True
@@ -2081,9 +2082,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Memory, in MiB, for the token ids of recent chat prompts, so a turn that
     # repeats a previous prompt tokenizes only what it adds. DeepSeek V4.1 only.
+    # With more than one API server, the launcher holds it for all of them.
     # Default off (0).
     "VLLM_PREFIX_TOKEN_CACHE_MB": lambda: int(
         os.getenv("VLLM_PREFIX_TOKEN_CACHE_MB", "0")
+    ),
+    # Seconds a prompt's token ids stay in that cache unused. Default 30 min.
+    "VLLM_PREFIX_TOKEN_CACHE_TTL_S": lambda: int(
+        os.getenv("VLLM_PREFIX_TOKEN_CACHE_TTL_S", "1800")
     ),
     # If set, use the fp8 mfma in rocm paged attention.
     "VLLM_ROCM_FP8_MFMA_PAGE_ATTN": lambda: bool(

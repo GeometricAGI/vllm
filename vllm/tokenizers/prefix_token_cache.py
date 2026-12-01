@@ -6,38 +6,63 @@ A chat session resends its whole history on every turn, so each prompt
 repeats the previous one and adds a little. A Hugging Face fast tokenizer
 matches added tokens in the text first and encodes the text between them
 independently, so the ids of a text that ends with an added token are a prefix
-of the ids of every text that extends it. This cache keeps, for each prompt it
-tokenized, the ids up to each occurrence of a few added tokens (the
-boundaries), keyed by a SHA-256 of the UTF-8 text up to it, and encodes only
-the text after the longest boundary it finds. It keeps no text.
+of the ids of every text that extends it. `PrefixTokenCache` cuts a prompt at
+each occurrence of a few added tokens (the boundaries), keys each cut by a
+SHA-256 of the UTF-8 text before it, and encodes only the text after the
+longest cut a `PrefixTokenStore` holds ids for. No text is kept.
 
 The ids it returns equal a full encode as long as every occurrence of a
-boundary string is matched as that token. ``unsafe_reason`` refuses a
+boundary string is matched as that token. `unsafe_reason` refuses a
 tokenizer where that can fail: a normalizer, special tokens split as text, or
 a boundary token that strips whitespace or overlaps another added token.
+
+With more than one API server, the launcher holds one store for all of them
+(`start_shared_prefix_token_store`) and each reaches it over a Unix socket,
+so a session's turns hit whichever server they reach. A store that cannot be
+reached is a miss: the prompt is tokenized in full.
 """
 
+import atexit
 import hashlib
 import json
+import os
+import shutil
+import socket
+import socketserver
+import struct
+import tempfile
 import threading
+import time
 from array import array
 from collections import OrderedDict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 
 import numpy as np
 from tokenizers import Tokenizer
 
+import vllm.envs as envs
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
+# Set by the launcher for the API servers it starts: the shared store's socket.
+STORE_PATH_ENV = "VLLM_PREFIX_TOKEN_STORE"
+
+_KEY_BYTES = hashlib.sha256().digest_size
 # Index overhead per boundary: a 32-byte digest, its dict slot and tuple.
 _BYTES_PER_BOUNDARY = 160
 _LOG_EVERY = 1000
+# More keys or ids than a 1M-token prompt can have is a broken peer.
+_MAX_ITEMS = 1 << 24
+_SOCKET_TIMEOUT_S = 2.0
+_RECONNECT_AFTER_S = 5.0
+
+Hit = tuple[int, int, bytes]
+"""A store hit: the entry's id, the boundary's index, and the ids before it."""
 
 
 class _Entry:
-    __slots__ = ("ids", "keys", "token_ends", "live", "nbytes")
+    __slots__ = ("ids", "keys", "token_ends", "live", "nbytes", "used")
 
     def __init__(self, ids: array, keys: list[bytes], token_ends: list[int]):
         self.ids = ids
@@ -45,6 +70,7 @@ class _Entry:
         self.token_ends = token_ends
         self.live = 0
         self.nbytes = ids.itemsize * len(ids) + _BYTES_PER_BOUNDARY * len(keys)
+        self.used = 0.0
 
 
 def _overlaps(a: str, b: str) -> bool:
@@ -80,14 +106,348 @@ def unsafe_reason(tokenizer: Tokenizer, boundary_tokens: Iterable[str]) -> str |
     return None
 
 
+class PrefixTokenStore:
+    """Token ids of recent prompts, by the key of each of their boundaries.
+
+    Args:
+        max_bytes: Memory budget; least recently used prompts go first.
+        ttl_s: A prompt not used for this long goes, whatever the budget.
+        clock: Monotonic seconds.
+
+    """
+
+    def __init__(
+        self,
+        max_bytes: int,
+        ttl_s: float,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._max_bytes = max_bytes
+        self._ttl_s = ttl_s
+        self._clock = clock
+        self._index: dict[bytes, tuple[_Entry, int]] = {}
+        self._entries: OrderedDict[int, _Entry] = OrderedDict()
+        self._ids_of: dict[_Entry, int] = {}
+        self._next_id = 0
+        self._bytes = 0
+        self._lock = threading.Lock()
+        self.lookups = 0
+        self.hits = 0
+
+    @property
+    def ttl_s(self) -> float:
+        return self._ttl_s
+
+    @property
+    def nbytes(self) -> int:
+        return self._bytes
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def lookup(self, keys: Sequence[bytes]) -> Hit | None:
+        """The ids before the last of `keys` that the store holds."""
+        with self._lock:
+            now = self._clock()
+            self._expire(now)
+            self.lookups += 1
+            hit = None
+            for i in range(len(keys) - 1, -1, -1):
+                found = self._index.get(keys[i])
+                # Equal prefixes hold equally many boundaries.
+                if found is not None and found[1] == i:
+                    entry = found[0]
+                    entry_id = self._ids_of[entry]
+                    entry.used = now
+                    self._entries.move_to_end(entry_id)
+                    self.hits += 1
+                    hit = (entry_id, i, entry.ids[: entry.token_ends[i]].tobytes())
+                    break
+            if self.lookups % _LOG_EVERY == 0:
+                logger.info(
+                    "Prefix token store: %d of %d prompts hit; %d prompts, "
+                    "%.1f MiB held",
+                    self.hits,
+                    self.lookups,
+                    len(self._entries),
+                    self._bytes / 2**20,
+                )
+            return hit
+
+    def store(
+        self,
+        keys: Sequence[bytes],
+        base: tuple[int, int] | None,
+        tail_ends: Sequence[int],
+        tail: bytes,
+    ) -> None:
+        """Keep a prompt: the ids of a hit's `base` (entry id, boundary index)
+        followed by `tail`, whose boundaries end at `tail_ends`. A base that
+        has gone since its lookup drops the prompt."""
+        ids = array("I")
+        head_ends: list[int] = []
+        with self._lock:
+            now = self._clock()
+            self._expire(now)
+            if base is not None:
+                entry = self._entries.get(base[0])
+                i = base[1]
+                if entry is None or i >= len(entry.keys) or entry.keys[i] != keys[i]:
+                    return
+                ids = entry.ids[: entry.token_ends[i]]
+                head_ends = entry.token_ends[: i + 1]
+            head_len = len(ids)
+            ids.frombytes(tail)
+            token_ends = head_ends + [head_len + end for end in tail_ends]
+            if not keys or len(token_ends) != len(keys):
+                return
+            del ids[token_ends[-1] :]
+            entry = _Entry(ids, list(keys), token_ends)
+            entry.used = now
+            self._insert(entry)
+
+    def expire(self) -> None:
+        """Drop the prompts unused for the TTL."""
+        with self._lock:
+            self._expire(self._clock())
+
+    def _expire(self, now: float) -> None:
+        while self._entries:
+            oldest = next(iter(self._entries.values()))
+            if now - oldest.used < self._ttl_s:
+                break
+            self._evict(oldest)
+
+    def _insert(self, entry: _Entry) -> None:
+        for i, key in enumerate(entry.keys):
+            old = self._index.get(key)
+            if old is not None:
+                self._release(old[0])
+            self._index[key] = (entry, i)
+        entry.live = len(entry.keys)
+        entry_id = self._next_id
+        self._next_id += 1
+        self._entries[entry_id] = entry
+        self._ids_of[entry] = entry_id
+        self._bytes += entry.nbytes
+        while self._bytes > self._max_bytes and self._entries:
+            self._evict(next(iter(self._entries.values())))
+
+    def _evict(self, entry: _Entry) -> None:
+        for key in entry.keys:
+            current = self._index.get(key)
+            if current is not None and current[0] is entry:
+                del self._index[key]
+        entry.live = 0
+        self._drop(entry)
+
+    def _release(self, entry: _Entry) -> None:
+        entry.live -= 1
+        if entry.live == 0:
+            self._drop(entry)
+
+    def _drop(self, entry: _Entry) -> None:
+        entry_id = self._ids_of.pop(entry, None)
+        if entry_id is not None:
+            del self._entries[entry_id]
+            self._bytes -= entry.nbytes
+
+
+def _recv_exactly(sock: socket.socket, n: int) -> bytearray:
+    buf = bytearray(n)
+    view = memoryview(buf)
+    while view:
+        got = sock.recv_into(view)
+        if not got:
+            raise ConnectionError("prefix token store connection closed")
+        view = view[got:]
+    return buf
+
+
+def _recv_count(sock: socket.socket) -> int:
+    (n,) = struct.unpack("<I", _recv_exactly(sock, 4))
+    if n > _MAX_ITEMS:
+        raise ValueError(f"{n} items")
+    return n
+
+
+def _recv_keys(sock: socket.socket) -> list[bytes]:
+    data = bytes(_recv_exactly(sock, _recv_count(sock) * _KEY_BYTES))
+    return [data[i : i + _KEY_BYTES] for i in range(0, len(data), _KEY_BYTES)]
+
+
+class RemotePrefixTokenStore:
+    """A `PrefixTokenStore` in another process, over its Unix socket.
+
+    Each thread keeps its own connection. Any failure is a miss or a dropped
+    store, and the next attempt waits `_RECONNECT_AFTER_S`.
+    """
+
+    def __init__(self, path: str) -> None:
+        self._path = path
+        self._local = threading.local()
+        self._retry_at = 0.0
+
+    def lookup(self, keys: Sequence[bytes]) -> Hit | None:
+        try:
+            sock = self._connection()
+            if sock is None:
+                return None
+            sock.sendall(b"L" + struct.pack("<I", len(keys)) + b"".join(keys))
+            entry_id, i, n = struct.unpack("<qII", _recv_exactly(sock, 16))
+            if entry_id < 0:
+                return None
+            return entry_id, i, bytes(_recv_exactly(sock, 4 * n))
+        except (OSError, ValueError, struct.error) as e:
+            self._disconnect(e)
+            return None
+
+    def store(
+        self,
+        keys: Sequence[bytes],
+        base: tuple[int, int] | None,
+        tail_ends: Sequence[int],
+        tail: bytes,
+    ) -> None:
+        try:
+            sock = self._connection()
+            if sock is None:
+                return
+            base_id, base_i = base if base is not None else (-1, 0)
+            sock.sendall(
+                b"S"
+                + struct.pack("<qII", base_id, base_i, len(keys))
+                + b"".join(keys)
+                + struct.pack("<I", len(tail_ends))
+                + array("I", tail_ends).tobytes()
+                + struct.pack("<I", len(tail) // 4)
+                + tail
+            )
+        except (OSError, ValueError, struct.error) as e:
+            self._disconnect(e)
+
+    def _connection(self) -> socket.socket | None:
+        sock = getattr(self._local, "sock", None)
+        if sock is not None:
+            return sock
+        if time.monotonic() < self._retry_at:
+            return None
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(_SOCKET_TIMEOUT_S)
+        try:
+            sock.connect(self._path)
+        except OSError:
+            sock.close()
+            raise
+        self._local.sock = sock
+        return sock
+
+    def _disconnect(self, error: Exception) -> None:
+        logger.warning_once(
+            "Prefix token store unreachable, tokenizing in full: %s", error
+        )
+        sock = getattr(self._local, "sock", None)
+        if sock is not None:
+            sock.close()
+            self._local.sock = None
+        self._retry_at = time.monotonic() + _RECONNECT_AFTER_S
+
+
+def serve_prefix_token_store(
+    path: str, store: PrefixTokenStore
+) -> socketserver.ThreadingUnixStreamServer:
+    """Serve `store` on a Unix socket at `path`, on daemon threads."""
+
+    class Handler(socketserver.BaseRequestHandler):
+        def handle(self) -> None:
+            sock = self.request
+            try:
+                while op := sock.recv(1):
+                    if op == b"L":
+                        hit = store.lookup(_recv_keys(sock))
+                        if hit is None:
+                            sock.sendall(struct.pack("<qII", -1, 0, 0))
+                        else:
+                            entry_id, i, ids = hit
+                            sock.sendall(
+                                struct.pack("<qII", entry_id, i, len(ids) // 4) + ids
+                            )
+                    elif op == b"S":
+                        base_id, base_i, n_keys = struct.unpack(
+                            "<qII", _recv_exactly(sock, 16)
+                        )
+                        if n_keys > _MAX_ITEMS:
+                            return
+                        data = bytes(_recv_exactly(sock, n_keys * _KEY_BYTES))
+                        keys = [
+                            data[i : i + _KEY_BYTES]
+                            for i in range(0, len(data), _KEY_BYTES)
+                        ]
+                        ends = array("I")
+                        ends.frombytes(_recv_exactly(sock, 4 * _recv_count(sock)))
+                        tail = bytes(_recv_exactly(sock, 4 * _recv_count(sock)))
+                        base = (base_id, base_i) if base_id >= 0 else None
+                        store.store(keys, base, ends.tolist(), tail)
+                    else:
+                        return
+            except (OSError, ValueError, struct.error) as e:
+                logger.debug("Prefix token store connection ended: %s", e)
+
+    server = socketserver.ThreadingUnixStreamServer(path, Handler)
+    server.daemon_threads = True
+    threading.Thread(
+        target=server.serve_forever, name="prefix-token-store", daemon=True
+    ).start()
+
+    def sweep() -> None:
+        while True:
+            time.sleep(min(60.0, store.ttl_s))
+            store.expire()
+
+    threading.Thread(target=sweep, name="prefix-token-store-ttl", daemon=True).start()
+    return server
+
+
+def start_shared_prefix_token_store() -> PrefixTokenStore | None:
+    """In the launcher, before it starts the API servers: serve one store for
+    all of them, from this process's memory, so it lives and dies with it."""
+    if envs.VLLM_PREFIX_TOKEN_CACHE_MB <= 0:
+        return None
+    directory = tempfile.mkdtemp(prefix="vllm-prefix-tokens-")
+    atexit.register(shutil.rmtree, directory, ignore_errors=True)
+    path = os.path.join(directory, "store.sock")
+    store = _local_store()
+    serve_prefix_token_store(path, store)
+    os.environ[STORE_PATH_ENV] = path
+    logger.info("Prefix token store shared by the API servers at %s", path)
+    return store
+
+
+def _local_store() -> PrefixTokenStore:
+    return PrefixTokenStore(
+        envs.VLLM_PREFIX_TOKEN_CACHE_MB * 2**20,
+        envs.VLLM_PREFIX_TOKEN_CACHE_TTL_S,
+    )
+
+
+def make_prefix_token_store() -> PrefixTokenStore | RemotePrefixTokenStore | None:
+    """The launcher's shared store when it started one, else one of this
+    process's own; None when the cache is off."""
+    if envs.VLLM_PREFIX_TOKEN_CACHE_MB <= 0:
+        return None
+    if path := os.environ.get(STORE_PATH_ENV):
+        return RemotePrefixTokenStore(path)
+    return _local_store()
+
+
 class PrefixTokenCache:
-    """Token ids of recent prompts, reusable up to any boundary token.
+    """Tokenizes a prompt after the longest prefix `store` holds ids for.
 
     Args:
         tokenizer: The Rust tokenizer, for the boundary tokens' ids.
         boundary_tokens: Added tokens to cut at. Check them with
             `unsafe_reason` first.
-        max_bytes: Memory budget; least recently used prompts go first.
+        store: Where the ids live.
 
     """
 
@@ -95,7 +455,7 @@ class PrefixTokenCache:
         self,
         tokenizer: Tokenizer,
         boundary_tokens: Iterable[str],
-        max_bytes: int,
+        store: PrefixTokenStore | RemotePrefixTokenStore,
     ) -> None:
         self._patterns: list[tuple[bytes, int]] = []
         for content in boundary_tokens:
@@ -106,11 +466,7 @@ class PrefixTokenCache:
         self._boundary_ids = np.array(
             sorted({tid for _, tid in self._patterns}), dtype=np.uint32
         )
-        self._max_bytes = max_bytes
-        self._index: dict[bytes, tuple[_Entry, int]] = {}
-        self._lru: OrderedDict[_Entry, None] = OrderedDict()
-        self._bytes = 0
-        self._lock = threading.Lock()
+        self.store = store
         self.lookups = 0
         self.hits = 0
         self.tokens = 0
@@ -127,42 +483,40 @@ class PrefixTokenCache:
         """The ids of `text`, as `encode(text)` returns them.
 
         `encode` must not add special tokens. With `max_length`, `encode`
-        may truncate to it: a result that reaches it is never cached, and a
+        may truncate to it: a result that reaches it is never kept, and a
         reused prefix that would reach it returns None, for the caller to
         encode the whole text itself.
         """
         data = text.encode()
         boundaries = self._boundaries(data)
         keys = self._keys(data, boundaries, salt)
+        hit = self.store.lookup(keys) if keys else None
 
-        hit: tuple[_Entry, int] | None = None
-        with self._lock:
-            for i in range(len(keys) - 1, -1, -1):
-                found = self._index.get(keys[i])
-                # Equal prefixes hold equally many boundaries.
-                if found is not None and found[1] == i:
-                    hit = found
-                    self._lru.move_to_end(found[0])
-                    break
-
+        base: tuple[int, int] | None = None
+        head_len = 0
         if hit is None:
             ids = encode(text)
-            head, head_ends, new_boundaries = array("I"), [], boundaries
-            cacheable = max_length is None or len(ids) < max_length
             tail_ids = ids
+            new_boundaries = boundaries
+            keep = max_length is None or len(ids) < max_length
         else:
-            entry, i = hit
-            head = entry.ids[: entry.token_ends[i]]
-            head_ends = entry.token_ends[: i + 1]
-            new_boundaries = boundaries[i + 1 :]
+            entry_id, i, head_bytes = hit
+            head = array("I")
+            head.frombytes(head_bytes)
+            head_len = len(head)
             tail_ids = encode(data[boundaries[i][0] :].decode())
-            if max_length is not None and len(head) + len(tail_ids) >= max_length:
+            if max_length is not None and head_len + len(tail_ids) >= max_length:
                 return None
             ids = head.tolist() + tail_ids
-            cacheable = True
+            base = (entry_id, i)
+            new_boundaries = boundaries[i + 1 :]
+            keep = True
 
-        self._count(hit is not None, len(ids), len(head))
-        if not cacheable or not boundaries:
+        self.lookups += 1
+        self.hits += hit is not None
+        self.tokens += len(ids)
+        self.reused_tokens += head_len
+        if not keep or not keys:
             return ids
 
         tail = array("I", tail_ids)
@@ -174,10 +528,7 @@ class PrefixTokenCache:
             logger.warning_once("Prefix token cache: boundaries do not match")
             return ids if hit is None else encode(text)
 
-        token_ends = head_ends + (positions + 1 + len(head)).tolist()
-        stored = head + tail
-        del stored[token_ends[-1] :]
-        self._insert(_Entry(stored, keys, token_ends))
+        self.store.store(keys, base, (positions + 1).tolist(), tail.tobytes())
         return ids
 
     def _boundaries(self, data: bytes) -> list[tuple[int, int]]:
@@ -214,48 +565,3 @@ class PrefixTokenCache:
     def _positions(self, ids: array) -> np.ndarray:
         arr = np.frombuffer(ids, dtype=np.uint32)
         return np.flatnonzero(np.isin(arr, self._boundary_ids))
-
-    def _insert(self, entry: _Entry) -> None:
-        with self._lock:
-            for i, key in enumerate(entry.keys):
-                old = self._index.get(key)
-                if old is not None:
-                    self._release(old[0])
-                self._index[key] = (entry, i)
-            entry.live = len(entry.keys)
-            self._lru[entry] = None
-            self._bytes += entry.nbytes
-            while self._bytes > self._max_bytes and self._lru:
-                oldest = next(iter(self._lru))
-                for key in oldest.keys:
-                    current = self._index.get(key)
-                    if current is not None and current[0] is oldest:
-                        del self._index[key]
-                oldest.live = 0
-                self._drop(oldest)
-
-    def _release(self, entry: _Entry) -> None:
-        entry.live -= 1
-        if entry.live == 0:
-            self._drop(entry)
-
-    def _drop(self, entry: _Entry) -> None:
-        if entry in self._lru:
-            del self._lru[entry]
-            self._bytes -= entry.nbytes
-
-    def _count(self, hit: bool, tokens: int, reused: int) -> None:
-        self.lookups += 1
-        self.hits += hit
-        self.tokens += tokens
-        self.reused_tokens += reused
-        if self.lookups % _LOG_EVERY == 0:
-            logger.info(
-                "Prefix token cache: %d of %d prompts hit, %.1f%% of their "
-                "tokens reused; %d prompts, %.1f MiB held",
-                self.hits,
-                self.lookups,
-                100 * self.reused_tokens / max(self.tokens, 1),
-                len(self._lru),
-                self._bytes / 2**20,
-            )
