@@ -858,6 +858,24 @@ class BaseRenderer(ABC, Generic[_T]):
             *(self.tokenize_prompt_async(prompt, params) for prompt in prompts)
         )
 
+    @staticmethod
+    def _salt_text_prompts(
+        prompts: Sequence[DictPrompt],
+        prompt_extras: dict[str, Any] | None,
+    ) -> list[DictPrompt]:
+        """Copies of `prompts` whose text prompts carry the cache salt before
+        they are tokenized, so a renderer can keep tokenizer-side caches apart
+        by it. Step 3 sets it on the tokenized prompts as well."""
+        salt = (prompt_extras or {}).get("cache_salt")
+        if salt is None:
+            return list(prompts)
+        return [
+            {**prompt, "cache_salt": salt}  # type: ignore[misc]
+            if isinstance(prompt.get("prompt"), str)
+            else prompt
+            for prompt in prompts
+        ]
+
     # Step 3: Add extra keys to the prompts
     def _apply_prompt_extras(
         self,
@@ -1301,6 +1319,7 @@ class BaseRenderer(ABC, Generic[_T]):
             tok_params = self.default_cmpl_tok_params
 
         dict_prompts = self.render_prompts(prompts)
+        dict_prompts = self._salt_text_prompts(dict_prompts, prompt_extras)
         tok_prompts = self.tokenize_prompts(dict_prompts, tok_params)
 
         self._apply_prompt_extras(tok_prompts, prompt_extras)
@@ -1326,6 +1345,7 @@ class BaseRenderer(ABC, Generic[_T]):
             tok_params = self.default_cmpl_tok_params
 
         dict_prompts = await self.render_prompts_async(prompts)
+        dict_prompts = self._salt_text_prompts(dict_prompts, prompt_extras)
         tok_prompts = await self.tokenize_prompts_async(dict_prompts, tok_params)
 
         self._apply_prompt_extras(tok_prompts, prompt_extras)
@@ -1364,6 +1384,7 @@ class BaseRenderer(ABC, Generic[_T]):
             out_conversations.append(conv)
             dict_prompts.append(prompt)
 
+        dict_prompts = self._salt_text_prompts(dict_prompts, prompt_extras)
         tok_prompts = self.tokenize_prompts(dict_prompts, tok_params)
 
         prompt_extras = dict(prompt_extras or {})
@@ -1404,6 +1425,7 @@ class BaseRenderer(ABC, Generic[_T]):
             out_conversations.append(conv)
             dict_prompts.append(prompt)
 
+        dict_prompts = self._salt_text_prompts(dict_prompts, prompt_extras)
         tok_prompts = await self.tokenize_prompts_async(dict_prompts, tok_params)
 
         prompt_extras = dict(prompt_extras or {})
