@@ -143,6 +143,22 @@ B300 has several times the memory bandwidth, so the state writes this removes ar
 bottleneck there. The change is correct on B300 but worth turning on only on bandwidth-limited
 GPUs such as the RTX PRO 6000.
 
+**H200 (sm_90), Nebius eu-west1, 2026-12-01**
+
+Setup: the fork build (v0.34.0+geo.1 with this branch's files) serving the public
+`Qwen/Qwen3.8-27B-FP8`. MTP 3, FP8 KV, default attention (FlashAttention), 16K step, prefix
+caching off.
+
+| Test | Result |
+|---|---|
+| Kernel tests vs upstream `_C` op | 37/37 bit-exact; 118 fused-kernel tests pass |
+| Engine greedy identity, async scheduling off | 48/48 pure decode (4.8 → 4.5 s), 12/12 single requests; 21/48 for the batch with a mixed step |
+| Throughput on the 10K-in/1K-out load, off → on | c=16: 10,206 → 10,313; c=32: 11,547 → 11,623; c=48: 11,920 → 12,138; c=64: 12,213 → 12,349 tok/s (+0.7% to +1.8%) |
+
+The flag-off fork build matched stock vLLM 0.34.0 within 2% at every level. The gain follows
+memory bandwidth: +8% on RTX PRO 6000 (about 1.8 TB/s), about 1% on H200 (4.8 TB/s), none on
+B300.
+
 **Not done**
 
 - **Run-to-run reproducibility, explained (2026-12-01).** Greedy output of the *stock* engine does
