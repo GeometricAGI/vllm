@@ -8,6 +8,7 @@ import socket
 import tempfile
 from types import SimpleNamespace
 from typing import cast
+from unittest.mock import Mock
 
 import pytest
 from tokenizers import (
@@ -20,6 +21,8 @@ from tokenizers import (
 )
 from transformers import TokenizersBackend
 
+import vllm.renderers.deepseek_v4 as deepseek_v4_renderer
+from vllm import envs
 from vllm.renderers.base import BaseRenderer
 from vllm.renderers.deepseek_v4 import _V41_BOUNDARY_TOKENS, DeepseekV41Renderer
 from vllm.renderers.params import TokenizeParams
@@ -52,11 +55,11 @@ TOOLS = [
 ]
 
 
-def _session(tools: bool):
+def _session(tools: bool, task: str = "Fix the bug in main.py 123"):
     """Each request of an agent session, which resends its whole history."""
     messages: list[dict] = [
         {"role": "system", "content": "You are a coding agent.\n"},
-        {"role": "user", "content": "Fix the bug in main.py 123"},
+        {"role": "user", "content": task},
     ]
     yield list(messages)
     for turn in range(6):
@@ -156,6 +159,96 @@ def test_each_turn_matches_a_full_encode(hf_tokenizer, tools, thinking):
         previous = ids
 
 
+def test_a_resent_prompt_reuses_all_of_it(hf_tokenizer):
+    tokenizer = get_deepseek_v41_tokenizer(hf_tokenizer)
+    text = _render(tokenizer, list(_session(True))[2], True)
+    encode = _encode(hf_tokenizer)
+    cache = _cache(hf_tokenizer)
+    cache.encode(text, encode)
+    assert cache.encode(text, encode) == encode(text)
+    assert cache.hits == 1
+    assert cache.reused_tokens == len(encode(text))
+
+
+def _shared_prefix_tokens(cache, text: str, other: str, encode) -> int:
+    """Tokens of `text` up to the last boundary it shares with `other`."""
+    common = len(os.path.commonprefix([text.encode(), other.encode()]))
+    ends = [end for end, _ in cache._boundaries(text.encode()) if end <= common]
+    return len(encode(text.encode()[: ends[-1]].decode()))
+
+
+def test_branching_sessions_keep_their_own_hits(hf_tokenizer):
+    # B shares A's system prompt and tools, then asks something else. Each
+    # store takes over the other's shared keys, and both must keep hitting.
+    tokenizer = get_deepseek_v41_tokenizer(hf_tokenizer)
+    encode = _encode(hf_tokenizer)
+    cache = _cache(hf_tokenizer)
+    a = [_render(tokenizer, m, True) for m in list(_session(True))[:3]]
+    b = [_render(tokenizer, m, True) for m in list(_session(True, "Add a CLI"))[:2]]
+
+    def reused(text: str) -> int:
+        before = cache.reused_tokens
+        assert cache.encode(text, encode) == encode(text)
+        return cache.reused_tokens - before
+
+    reused(a[0])
+    assert reused(a[1]) == len(encode(a[0]))
+    shared = _shared_prefix_tokens(cache, b[0], a[1], encode)
+    assert 0 < shared < len(encode(b[0]))
+    assert reused(b[0]) == shared
+    assert reused(a[2]) == len(encode(a[1]))
+    assert reused(b[1]) == len(encode(b[0]))
+    assert len(cache.store) == 2
+
+
+def test_text_after_the_last_boundary_is_not_reused(hf_tokenizer):
+    # A prefill that the next turn continues: its ids may merge differently
+    # with what follows, so only the ids up to the last boundary are reused,
+    # and only those are held.
+    tokenizer = get_deepseek_v41_tokenizer(hf_tokenizer)
+    first, second = list(_session(True))[:2]
+    encode = _encode(hf_tokenizer)
+    cache = _cache(hf_tokenizer)
+    head = _render(tokenizer, first, True, thinking=True)
+    prefilled = head + "I should rea"
+    text = _render(tokenizer, second, True, thinking=True)
+    assert text.startswith(prefilled)
+    assert cache.encode(prefilled, encode) == encode(prefilled)
+    without_prefill = _cache(hf_tokenizer)
+    without_prefill.encode(head, encode)
+    assert cache.store.nbytes == without_prefill.store.nbytes
+    assert cache.encode(text, encode) == encode(text)
+    assert cache.reused_tokens == len(encode(head))
+
+
+def test_store_drops_a_prompt_whose_base_went_after_lookup(hf_tokenizer):
+    # As when another API server's prompts evict the base between this
+    # server's lookup and store.
+    tokenizer = get_deepseek_v41_tokenizer(hf_tokenizer)
+    first, second, third = (
+        _render(tokenizer, m, True) for m in list(_session(True))[:3]
+    )
+    clock = _Clock()
+    store = PrefixTokenStore(2**30, ttl_s=60, clock=clock)
+    lookup = store.lookup
+
+    def lookup_then_expire(keys):
+        hit = lookup(keys)
+        clock.now += 60
+        return hit
+
+    store.lookup = lookup_then_expire  # type: ignore[method-assign]
+    cache = _cache(hf_tokenizer, store=store)
+    encode = _encode(hf_tokenizer)
+    cache.encode(first, encode)
+    clock.now = 0
+    assert cache.encode(second, encode) == encode(second)
+    assert cache.hits == 1
+    assert len(store) == 0 and store.nbytes == 0
+    assert cache.encode(third, encode) == encode(third)
+    assert cache.hits == 1
+
+
 def test_salts_do_not_share_prompts(hf_tokenizer):
     tokenizer = get_deepseek_v41_tokenizer(hf_tokenizer)
     text = _render(tokenizer, list(_session(True))[-1], True)
@@ -201,9 +294,11 @@ def test_max_length(hf_tokenizer):
     assert cache.encode(_render(tokenizer, second, True), encode, max_length=n) is None
 
 
-def _tokenizer(*added: AddedToken, normalizer=None) -> Tokenizer:
+def _tokenizer(*added: AddedToken, normalizer=None, pre_tokenizer=None) -> Tokenizer:
     raw = Tokenizer(models.BPE())
-    raw.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    raw.pre_tokenizer = pre_tokenizer or pre_tokenizers.ByteLevel(
+        add_prefix_space=False
+    )
     if normalizer is not None:
         raw.normalizer = normalizer
     raw.add_tokens(list(added))
@@ -223,6 +318,29 @@ def _tokenizer(*added: AddedToken, normalizer=None) -> Tokenizer:
         (_tokenizer(AddedToken("<u>"), AddedToken("a<u")), "overlaps"),
         (_tokenizer(AddedToken("<u>"), AddedToken(">b")), "overlaps"),
         (_tokenizer(AddedToken("<v>")), "not an added token"),
+        (
+            _tokenizer(
+                AddedToken("<u>"),
+                pre_tokenizer=pre_tokenizers.Metaspace(prepend_scheme="first"),
+            ),
+            "first segment",
+        ),
+        (
+            _tokenizer(
+                AddedToken("<u>"),
+                pre_tokenizer=pre_tokenizers.Sequence(
+                    [pre_tokenizers.Metaspace(prepend_scheme="first")]
+                ),
+            ),
+            "first segment",
+        ),
+        (
+            _tokenizer(
+                AddedToken("<u>"),
+                pre_tokenizer=pre_tokenizers.Metaspace(prepend_scheme="always"),
+            ),
+            None,
+        ),
     ],
 )
 def test_unsafe_reason(tokenizer, reason):
@@ -265,6 +383,55 @@ def test_renderer_tokenizes_as_without_the_cache(hf_tokenizer, add_special_token
     assert cache.lookups == (0 if add_special_tokens else 7)
 
 
+def _constructed_renderer(tokenizer) -> DeepseekV41Renderer:
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            renderer_num_workers=1,
+            supports_multimodal_inputs=False,
+            multimodal_config=None,
+        ),
+        parallel_config=SimpleNamespace(_api_process_rank=0),
+    )
+    return DeepseekV41Renderer(config, tokenizer)  # type: ignore[arg-type]
+
+
+def test_renderer_caches_only_for_a_safe_tokenizer(hf_tokenizer, monkeypatch):
+    monkeypatch.delenv(STORE_PATH_ENV, raising=False)
+    monkeypatch.setenv("VLLM_PREFIX_TOKEN_CACHE_MB", "1")
+    warn = Mock()
+    monkeypatch.setattr(deepseek_v4_renderer.logger, "warning", warn)
+    safe = _constructed_renderer(get_deepseek_v41_tokenizer(hf_tokenizer))
+    assert isinstance(safe._prefix_token_cache, PrefixTokenCache)
+    warn.assert_not_called()
+
+    raw = Tokenizer.from_str(hf_tokenizer.backend_tokenizer.to_str())
+    raw.normalizer = normalizers.Lowercase()
+    lowercase = TokenizersBackend(tokenizer_object=raw)
+    unsafe = _constructed_renderer(get_deepseek_v41_tokenizer(lowercase))
+    assert unsafe._prefix_token_cache is None
+    assert "normalizer" in warn.call_args.args[1]
+
+
+def test_renderer_falls_back_when_reuse_would_truncate(hf_tokenizer):
+    cache = _cache(hf_tokenizer)
+    plain = _renderer(hf_tokenizer, None)
+    cached = _renderer(hf_tokenizer, cache)
+    first, second = (
+        _render(plain.tokenizer, m, True) for m in list(_session(True))[:2]
+    )
+    n = len(_encode(hf_tokenizer)(first))
+    params = TokenizeParams(
+        max_total_tokens=n, max_output_tokens=0, add_special_tokens=False
+    )
+    for text in (first, second):
+        want = plain._tokenize_prompt({"prompt": text}, params)
+        assert cached._tokenize_prompt({"prompt": text}, params) == want
+    # The second turn hit the first, but reached max_length (n + 1) with it,
+    # so the plain encode truncated it instead.
+    assert len(want["prompt_token_ids"]) == n + 1
+    assert cache.store.hits == 1
+
+
 def test_text_prompts_carry_the_salt_before_tokenization():
     prompts = [{"prompt": "a"}, {"prompt_token_ids": [1]}]
     salted = BaseRenderer._salt_text_prompts(prompts, {"cache_salt": "s"})
@@ -278,6 +445,17 @@ class _Clock:
 
     def __call__(self) -> float:
         return self.now
+
+
+def test_ttl_zero_keeps_prompts_until_the_budget(monkeypatch):
+    monkeypatch.delenv(STORE_PATH_ENV, raising=False)
+    monkeypatch.setenv("VLLM_PREFIX_TOKEN_CACHE_MB", "1")
+    monkeypatch.setenv("VLLM_PREFIX_TOKEN_CACHE_TTL_S", "0")
+    store = make_prefix_token_store()
+    assert isinstance(store, PrefixTokenStore)
+    store.store([b"k" * 32], None, [1], b"\x01\x00\x00\x00")
+    store.expire()
+    assert len(store) == 1
 
 
 def test_idle_prompts_expire_whatever_the_budget(hf_tokenizer):
@@ -367,14 +545,50 @@ def test_a_broken_peer_does_not_stop_the_store(hf_tokenizer, socket_dir):
     server.server_close()
 
 
-def test_launcher_shares_its_store(monkeypatch):
-    monkeypatch.delenv(STORE_PATH_ENV, raising=False)
+def test_launcher_shares_its_store(monkeypatch, socket_dir):
+    # setenv first, so teardown removes what the launcher sets.
+    monkeypatch.setenv(STORE_PATH_ENV, "")
+    monkeypatch.delenv(STORE_PATH_ENV)
+    monkeypatch.setenv("TMPDIR", socket_dir)
+    monkeypatch.setattr(tempfile, "tempdir", None)
     monkeypatch.setenv("VLLM_PREFIX_TOKEN_CACHE_MB", "0")
-    start_shared_prefix_token_store()
+    assert start_shared_prefix_token_store() is None
     assert STORE_PATH_ENV not in os.environ
     assert make_prefix_token_store() is None
     monkeypatch.setenv("VLLM_PREFIX_TOKEN_CACHE_MB", "1")
     assert isinstance(make_prefix_token_store(), PrefixTokenStore)
-    start_shared_prefix_token_store()
-    assert os.path.exists(os.environ[STORE_PATH_ENV])
-    assert isinstance(make_prefix_token_store(), RemotePrefixTokenStore)
+    server = start_shared_prefix_token_store()
+    assert server is not None
+    try:
+        assert os.path.exists(os.environ[STORE_PATH_ENV])
+        assert isinstance(make_prefix_token_store(), RemotePrefixTokenStore)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_launcher_without_a_socket_leaves_each_server_its_own(monkeypatch, socket_dir):
+    monkeypatch.setenv(STORE_PATH_ENV, "")
+    monkeypatch.delenv(STORE_PATH_ENV)
+    monkeypatch.setenv("VLLM_PREFIX_TOKEN_CACHE_MB", "1")
+    # Longer than a Unix socket path may be.
+    deep = os.path.join(socket_dir, "d" * 120)
+    os.mkdir(deep)
+    monkeypatch.setenv("TMPDIR", deep)
+    monkeypatch.setattr(tempfile, "tempdir", None)
+    assert start_shared_prefix_token_store() is None
+    assert STORE_PATH_ENV not in os.environ
+    assert isinstance(make_prefix_token_store(), PrefixTokenStore)
+    assert os.listdir(deep) == []
+
+
+def test_cache_settings_are_known_and_not_compile_factors():
+    names = (
+        "VLLM_PREFIX_TOKEN_CACHE_MB",
+        "VLLM_PREFIX_TOKEN_CACHE_TTL_S",
+        STORE_PATH_ENV,
+    )
+    factors = envs.compile_factors()
+    for name in names:
+        assert name in envs.environment_variables
+        assert name not in factors

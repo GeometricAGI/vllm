@@ -13,8 +13,9 @@ longest cut a `PrefixTokenStore` holds ids for. No text is kept.
 
 The ids it returns equal a full encode as long as every occurrence of a
 boundary string is matched as that token. `unsafe_reason` refuses a
-tokenizer where that can fail: a normalizer, special tokens split as text, or
-a boundary token that strips whitespace or overlaps another added token.
+tokenizer where that can fail: a normalizer, special tokens split as text, a
+pre-tokenizer that treats the start of the text apart, or a boundary token
+that strips whitespace or overlaps another added token.
 
 With more than one API server, the launcher holds one store for all of them
 (`start_shared_prefix_token_store`) and each reaches it over a Unix socket,
@@ -25,6 +26,7 @@ reached is a miss: the prompt is tokenized in full.
 import atexit
 import hashlib
 import json
+import math
 import os
 import shutil
 import socket
@@ -83,9 +85,25 @@ def _overlaps(a: str, b: str) -> bool:
     return any(a.endswith(b[:n]) or b.endswith(a[:n]) for n in range(1, shortest))
 
 
+def _first_only_pre_tokenizer(pre_tokenizer: dict | None) -> str | None:
+    """A pre-tokenizer that changes only the text's first segment, which a
+    tail encoded alone would start."""
+    if pre_tokenizer is None:
+        return None
+    if pre_tokenizer.get("type") == "Sequence":
+        for inner in pre_tokenizer.get("pretokenizers", []):
+            if found := _first_only_pre_tokenizer(inner):
+                return found
+        return None
+    if pre_tokenizer.get("prepend_scheme") == "first":
+        return pre_tokenizer.get("type")
+    return None
+
+
 def unsafe_reason(tokenizer: Tokenizer, boundary_tokens: Iterable[str]) -> str | None:
     """Why splicing ids at `boundary_tokens` could differ from a full encode."""
-    normalizer = json.loads(tokenizer.to_str()).get("normalizer")
+    config = json.loads(tokenizer.to_str())
+    normalizer = config.get("normalizer")
     if normalizer is not None and normalizer != {
         "type": "Sequence",
         "normalizers": [],
@@ -93,6 +111,8 @@ def unsafe_reason(tokenizer: Tokenizer, boundary_tokens: Iterable[str]) -> str |
         return f"the tokenizer has a normalizer ({normalizer.get('type')})"
     if tokenizer.encode_special_tokens:
         return "the tokenizer splits special tokens as text"
+    if first_only := _first_only_pre_tokenizer(config.get("pre_tokenizer")):
+        return f"the {first_only} pre-tokenizer prepends to the first segment only"
     added = {t.content: t for t in tokenizer.get_added_tokens_decoder().values()}
     for content in boundary_tokens:
         token = added.get(content)
@@ -111,7 +131,8 @@ class PrefixTokenStore:
 
     Args:
         max_bytes: Memory budget; least recently used prompts go first.
-        ttl_s: A prompt not used for this long goes, whatever the budget.
+        ttl_s: A prompt not used for this long goes, whatever the budget;
+            `math.inf` keeps prompts until the budget needs their memory.
         clock: Monotonic seconds.
 
     """
@@ -353,9 +374,35 @@ class RemotePrefixTokenStore:
         self._retry_at = time.monotonic() + _RECONNECT_AFTER_S
 
 
+class PrefixTokenStoreServer(socketserver.ThreadingUnixStreamServer):
+    """Serves a store and expires its idle prompts until `shutdown`."""
+
+    daemon_threads = True
+
+    def __init__(self, path: str, handler: type, store: PrefixTokenStore) -> None:
+        super().__init__(path, handler)
+        self._stopped = threading.Event()
+        threading.Thread(
+            target=self.serve_forever, name="prefix-token-store", daemon=True
+        ).start()
+        interval = max(1.0, min(60.0, store.ttl_s))
+
+        def sweep() -> None:
+            while not self._stopped.wait(interval):
+                store.expire()
+
+        threading.Thread(
+            target=sweep, name="prefix-token-store-ttl", daemon=True
+        ).start()
+
+    def shutdown(self) -> None:
+        self._stopped.set()
+        super().shutdown()
+
+
 def serve_prefix_token_store(
     path: str, store: PrefixTokenStore
-) -> socketserver.ThreadingUnixStreamServer:
+) -> PrefixTokenStoreServer:
     """Serve `store` on a Unix socket at `path`, on daemon threads."""
 
     class Handler(socketserver.BaseRequestHandler):
@@ -393,40 +440,38 @@ def serve_prefix_token_store(
             except (OSError, ValueError, struct.error) as e:
                 logger.debug("Prefix token store connection ended: %s", e)
 
-    server = socketserver.ThreadingUnixStreamServer(path, Handler)
-    server.daemon_threads = True
-    threading.Thread(
-        target=server.serve_forever, name="prefix-token-store", daemon=True
-    ).start()
+    return PrefixTokenStoreServer(path, Handler, store)
 
-    def sweep() -> None:
-        while True:
-            time.sleep(min(60.0, store.ttl_s))
-            store.expire()
 
-    threading.Thread(target=sweep, name="prefix-token-store-ttl", daemon=True).start()
+def start_shared_prefix_token_store() -> PrefixTokenStoreServer | None:
+    """In the launcher, before it starts the API servers: serve one store for
+    all of them, from this process's memory, so it lives and dies with it.
+    Without a socket, each API server keeps a store of its own."""
+    if envs.VLLM_PREFIX_TOKEN_CACHE_MB <= 0:
+        return None
+    directory = None
+    try:
+        directory = tempfile.mkdtemp(prefix="vllm-prefix-tokens-")
+        path = os.path.join(directory, "store.sock")
+        server = serve_prefix_token_store(path, _local_store())
+    except OSError as e:
+        if directory is not None:
+            shutil.rmtree(directory, ignore_errors=True)
+        logger.warning(
+            "Prefix token store not shared, each API server keeps its own: %s", e
+        )
+        return None
+    atexit.register(shutil.rmtree, directory, ignore_errors=True)
+    os.environ[STORE_PATH_ENV] = path
+    logger.info("Prefix token store shared by the API servers at %s", path)
     return server
 
 
-def start_shared_prefix_token_store() -> PrefixTokenStore | None:
-    """In the launcher, before it starts the API servers: serve one store for
-    all of them, from this process's memory, so it lives and dies with it."""
-    if envs.VLLM_PREFIX_TOKEN_CACHE_MB <= 0:
-        return None
-    directory = tempfile.mkdtemp(prefix="vllm-prefix-tokens-")
-    atexit.register(shutil.rmtree, directory, ignore_errors=True)
-    path = os.path.join(directory, "store.sock")
-    store = _local_store()
-    serve_prefix_token_store(path, store)
-    os.environ[STORE_PATH_ENV] = path
-    logger.info("Prefix token store shared by the API servers at %s", path)
-    return store
-
-
 def _local_store() -> PrefixTokenStore:
+    ttl_s = envs.VLLM_PREFIX_TOKEN_CACHE_TTL_S
     return PrefixTokenStore(
         envs.VLLM_PREFIX_TOKEN_CACHE_MB * 2**20,
-        envs.VLLM_PREFIX_TOKEN_CACHE_TTL_S,
+        ttl_s if ttl_s > 0 else math.inf,
     )
 
 
