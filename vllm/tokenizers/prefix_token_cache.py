@@ -41,6 +41,7 @@ import struct
 import tempfile
 import threading
 import time
+import weakref
 from array import array
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Sequence
@@ -65,6 +66,7 @@ _LOG_EVERY = 1000
 _MAX_ITEMS = 1 << 24
 _SOCKET_TIMEOUT_S = 2.0
 _RECONNECT_AFTER_S = 5.0
+_SWEEP_MIN_S = 1.0
 
 Hit = tuple[int, int, bytes]
 """A store hit: the entry's id, the boundary's index, and the ids before it."""
@@ -283,7 +285,11 @@ class PrefixTokenStore:
             if base is not None:
                 entry = self._entries.get(base[0])
                 i = base[1]
-                if entry is None or i >= len(entry.keys) or entry.keys[i] != keys[i]:
+                if (
+                    entry is None
+                    or i >= min(len(entry.keys), len(keys))
+                    or entry.keys[i] != keys[i]
+                ):
                     return
                 ids = entry.ids[: entry.token_ends[i]]
                 head_ends = entry.token_ends[: i + 1]
@@ -371,13 +377,15 @@ class RemotePrefixTokenStore:
     """A `PrefixTokenStore` in another process, over its Unix socket.
 
     Each thread keeps its own connection. Any failure is a miss or a dropped
-    store, and the next attempt waits `_RECONNECT_AFTER_S`.
+    store, and the next attempt waits `_RECONNECT_AFTER_S`. Each outage logs
+    a warning, and the first connection after it says so.
     """
 
     def __init__(self, path: str) -> None:
         self._path = path
         self._local = threading.local()
         self._retry_at = 0.0
+        self._reachable: bool | None = None
 
     def lookup(self, keys: Sequence[bytes]) -> Hit | None:
         try:
@@ -430,18 +438,42 @@ class RemotePrefixTokenStore:
         except OSError:
             sock.close()
             raise
+        if self._reachable is False:
+            logger.info("Prefix token store reachable again")
+        self._reachable = True
         self._local.sock = sock
         return sock
 
     def _disconnect(self, error: Exception) -> None:
-        logger.warning_once(
-            "Prefix token store unreachable, tokenizing in full: %s", error
-        )
+        if self._reachable is not False:
+            logger.warning(
+                "Prefix token store unreachable, tokenizing in full: %s", error
+            )
+        self._reachable = False
         sock = getattr(self._local, "sock", None)
         if sock is not None:
             sock.close()
             self._local.sock = None
         self._retry_at = time.monotonic() + _RECONNECT_AFTER_S
+
+
+def _start_sweeper(store: PrefixTokenStore, stopped: threading.Event) -> None:
+    """Drop `store`'s idle prompts without traffic, until `stopped` is set or
+    the store is gone."""
+    if math.isinf(store.ttl_s):
+        return
+    interval = max(_SWEEP_MIN_S, min(60.0, store.ttl_s / 4))
+    ref = weakref.ref(store)
+
+    def sweep() -> None:
+        while not stopped.wait(interval):
+            live = ref()
+            if live is None:
+                return
+            live.expire()
+            del live
+
+    threading.Thread(target=sweep, name="prefix-token-store-ttl", daemon=True).start()
 
 
 class PrefixTokenStoreServer(socketserver.ThreadingUnixStreamServer):
@@ -455,15 +487,7 @@ class PrefixTokenStoreServer(socketserver.ThreadingUnixStreamServer):
         threading.Thread(
             target=self.serve_forever, name="prefix-token-store", daemon=True
         ).start()
-        interval = max(1.0, min(60.0, store.ttl_s))
-
-        def sweep() -> None:
-            while not self._stopped.wait(interval):
-                store.expire()
-
-        threading.Thread(
-            target=sweep, name="prefix-token-store-ttl", daemon=True
-        ).start()
+        _start_sweeper(store, self._stopped)
 
     def shutdown(self) -> None:
         self._stopped.set()
@@ -547,12 +571,14 @@ def _local_store() -> PrefixTokenStore:
 
 def make_prefix_token_store() -> PrefixTokenStore | RemotePrefixTokenStore | None:
     """The launcher's shared store when it started one, else one of this
-    process's own; None when the cache is off."""
+    process's own, swept like the shared one; None when the cache is off."""
     if envs.VLLM_PREFIX_TOKEN_CACHE_MB <= 0:
         return None
     if path := os.environ.get(STORE_PATH_ENV):
         return RemotePrefixTokenStore(path)
-    return _local_store()
+    store = _local_store()
+    _start_sweeper(store, threading.Event())
+    return store
 
 
 def make_prefix_token_cache(tokenizer: object) -> "PrefixTokenCache | None":
@@ -664,6 +690,14 @@ class PrefixTokenCache:
         self.hits += hit is not None
         self.tokens += len(ids)
         self.reused_tokens += head_len
+        if self.lookups % _LOG_EVERY == 0:
+            logger.info(
+                "Prefix token cache: %d of %d prompts hit, %.1f%% of their "
+                "tokens reused",
+                self.hits,
+                self.lookups,
+                100 * self.reused_tokens / max(self.tokens, 1),
+            )
         if not keep or not keys:
             return ids
 

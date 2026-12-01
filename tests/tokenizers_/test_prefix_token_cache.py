@@ -6,6 +6,8 @@ import os
 import shutil
 import socket
 import tempfile
+import threading
+import time
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import Mock
@@ -21,6 +23,7 @@ from tokenizers import (
 )
 from transformers import TokenizersBackend
 
+import vllm.tokenizers.prefix_token_cache as prefix_token_cache
 from vllm import envs
 from vllm.renderers.base import BaseRenderer
 from vllm.renderers.deepseek_v4 import DeepseekV41Renderer
@@ -531,6 +534,36 @@ class _Clock:
         return self.now
 
 
+def _wait_for(condition, timeout_s: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    while not condition():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.01)
+
+
+def test_a_process_store_drops_idle_prompts_without_traffic(monkeypatch):
+    monkeypatch.delenv(STORE_PATH_ENV, raising=False)
+    monkeypatch.setenv("VLLM_PREFIX_TOKEN_CACHE_MB", "1")
+    monkeypatch.setenv("VLLM_PREFIX_TOKEN_CACHE_TTL_S", "1")
+    monkeypatch.setattr(prefix_token_cache, "_SWEEP_MIN_S", 0.05)
+    store = make_prefix_token_store()
+    assert isinstance(store, PrefixTokenStore)
+    store.store([b"k" * 32], None, [1], b"\x01\x00\x00\x00")
+    assert len(store) == 1
+    _wait_for(lambda: len(store) == 0)
+
+
+def test_store_ignores_a_base_past_its_own_keys():
+    # As a peer could send: the base entry has 4 boundaries, the prompt 1.
+    store = PrefixTokenStore(2**20, ttl_s=1800)
+    keys = [bytes([i]) * 32 for i in range(4)]
+    store.store(keys, None, [1, 2, 3, 4], bytes(range(16)))
+    hit = store.lookup(keys)
+    assert hit is not None and hit[1] == 3
+    store.store(keys[:1], (hit[0], hit[1]), [], b"")
+    assert len(store) == 1
+
+
 def test_ttl_zero_keeps_prompts_until_the_budget(monkeypatch):
     monkeypatch.delenv(STORE_PATH_ENV, raising=False)
     monkeypatch.setenv("VLLM_PREFIX_TOKEN_CACHE_MB", "1")
@@ -582,9 +615,13 @@ def test_api_servers_share_one_store(hf_tokenizer, socket_dir):
         cache = caches[turn % 2]
         text = _render(tokenizer, messages, True, thinking=True)
         reused_before = cache.reused_tokens
+        held_before = store.nbytes
         assert cache.encode(text, encode, salt="k") == encode(text)
         assert cache.reused_tokens - reused_before == previous
         previous = len(encode(text))
+        # Stores are not acknowledged, and the next turn looks up over the
+        # other connection, so it could otherwise arrive first.
+        _wait_for(lambda held=held_before: store.nbytes != held)
     assert store.hits == 6 and len(store) == 1
     server.shutdown()
     server.server_close()
@@ -607,6 +644,43 @@ def test_unreachable_store_tokenizes_in_full(hf_tokenizer, socket_dir):
         listener.accept()[0].close()
         assert cache.encode(text, encode) == encode(text)
     assert cache.hits == 0 and missing.hits == 0
+
+
+def test_each_store_outage_is_logged(monkeypatch, socket_dir):
+    warn, info = Mock(), Mock()
+    monkeypatch.setattr("vllm.tokenizers.prefix_token_cache.logger.warning", warn)
+    monkeypatch.setattr("vllm.tokenizers.prefix_token_cache.logger.info", info)
+    monkeypatch.setattr(prefix_token_cache, "_RECONNECT_AFTER_S", 0.0)
+    path = os.path.join(socket_dir, "s")
+    remote = RemotePrefixTokenStore(path)
+    keys = [b"k" * 32]
+    # Before the launcher serves it: one outage, however many attempts.
+    assert remote.lookup(keys) is None
+    assert remote.lookup(keys) is None
+    assert warn.call_count == 1
+    server = serve_prefix_token_store(path, PrefixTokenStore(2**20, ttl_s=1800))
+    assert remote.lookup(keys) is None
+    assert "reachable again" in info.call_args.args[0]
+    server.shutdown()
+    server.server_close()
+    # A thread opens its own connection, which now fails: a second outage.
+    worker = threading.Thread(target=remote.lookup, args=(keys,))
+    worker.start()
+    worker.join()
+    assert warn.call_count == 2
+
+
+def test_the_cache_logs_how_many_tokens_it_reused(hf_tokenizer, monkeypatch):
+    info = Mock()
+    monkeypatch.setattr("vllm.tokenizers.prefix_token_cache.logger.info", info)
+    monkeypatch.setattr(prefix_token_cache, "_LOG_EVERY", 2)
+    tokenizer = get_deepseek_v41_tokenizer(hf_tokenizer)
+    text = _render(tokenizer, list(_session(True))[1], True)
+    cache = _cache(hf_tokenizer)
+    cache.encode(text, _encode(hf_tokenizer))
+    cache.encode(text, _encode(hf_tokenizer))
+    logged = [c.args for c in info.call_args_list if "tokens reused" in c.args[0]]
+    assert logged == [(logged[0][0], 1, 2, 50.0)]
 
 
 def test_a_broken_peer_does_not_stop_the_store(hf_tokenizer, socket_dir):
