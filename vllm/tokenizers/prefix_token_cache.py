@@ -7,15 +7,21 @@ repeats the previous one and adds a little. A Hugging Face fast tokenizer
 matches added tokens in the text first and encodes the text between them
 independently, so the ids of a text that ends with an added token are a prefix
 of the ids of every text that extends it. `PrefixTokenCache` cuts a prompt at
-each occurrence of a few added tokens (the boundaries), keys each cut by a
-SHA-256 of the UTF-8 text before it, and encodes only the text after the
-longest cut a `PrefixTokenStore` holds ids for. No text is kept.
+each occurrence of the tokenizer's added tokens (the boundaries), keys each
+cut by a SHA-256 of the UTF-8 text before it, and encodes only the text after
+the longest cut a `PrefixTokenStore` holds ids for. No text is kept.
 
 The ids it returns equal a full encode as long as every occurrence of a
-boundary string is matched as that token. `unsafe_reason` refuses a
-tokenizer where that can fail: a normalizer, special tokens split as text, a
-pre-tokenizer that treats the start of the text apart, or a boundary token
-that strips whitespace or overlaps another added token.
+boundary string is matched as that token. The tokenizer splits the raw text
+at added tokens it matches before normalizing, then normalizes and
+pre-tokenizes each piece on its own, so the text after a boundary encodes the
+same alone. `unsafe_reason` refuses a tokenizer where that can fail: special
+tokens split as text, a pre-tokenizer that treats the start of the text
+apart, or a boundary token that is matched after the normalizer, strips
+whitespace or overlaps another added token. `boundary_tokens` leaves out the
+added tokens it refuses, and `make_prefix_token_cache` also checks, through
+the tokenizer the renderer calls, that each boundary splits an encode
+exactly.
 
 With more than one API server, the launcher holds one store for all of them
 (`start_shared_prefix_token_store`) and each reaches it over a Unix socket,
@@ -40,6 +46,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterable, Sequence
 
 import numpy as np
+import regex as re
 from tokenizers import Tokenizer
 
 import vllm.envs as envs
@@ -75,14 +82,33 @@ class _Entry:
         self.used = 0.0
 
 
-def _overlaps(a: str, b: str) -> bool:
-    """Whether a match of `a` can hide or shift a match of `b` next to it."""
-    if a == b:
-        return False
-    if b in a or a in b:
-        return True
-    shortest = min(len(a), len(b))
-    return any(a.endswith(b[:n]) or b.endswith(a[:n]) for n in range(1, shortest))
+def _overlapping(contents: Sequence[str]) -> dict[str, str]:
+    """For each of `contents` whose match can hide or shift a match of another
+    next to it (one holds the other, or ends with the other's start), the
+    first such other."""
+    order = {c: i for i, c in enumerate(contents)}
+    found: dict[str, str] = {}
+
+    def link(a: str, b: str) -> None:
+        for x, y in ((a, b), (b, a)):
+            if x not in found or order[y] < order[found[x]]:
+                found[x] = y
+
+    starts: dict[str, list[str]] = {}
+    for c in contents:
+        for n in range(1, len(c)):
+            starts.setdefault(c[:n], []).append(c)
+    for c in contents:
+        for i in range(len(c)):
+            for j in range(i + 1, len(c) + 1):
+                inner = c[i:j]
+                if inner != c and inner in order:
+                    link(c, inner)
+        for n in range(1, len(c)):
+            for other in starts.get(c[-n:], ()):
+                if other != c:
+                    link(c, other)
+    return found
 
 
 def _first_only_pre_tokenizer(pre_tokenizer: dict | None) -> str | None:
@@ -100,29 +126,73 @@ def _first_only_pre_tokenizer(pre_tokenizer: dict | None) -> str | None:
     return None
 
 
+def _added_tokens(tokenizer: Tokenizer) -> dict:
+    return {t.content: t for t in tokenizer.get_added_tokens_decoder().values()}
+
+
+def _token_reasons(tokenizer: Tokenizer, config: dict) -> dict[str, str]:
+    """Why each added token that a cut there could move is refused."""
+    normalizer = config.get("normalizer")
+    if normalizer == {"type": "Sequence", "normalizers": []}:
+        normalizer = None
+    added = _added_tokens(tokenizer)
+    overlapping = _overlapping(list(added))
+    reasons: dict[str, str] = {}
+    for content, token in added.items():
+        if not content:
+            reasons[content] = "an added token is empty"
+        elif token.lstrip or token.rstrip or token.single_word:
+            reasons[content] = (
+                f"{content!r} strips whitespace or matches whole words only"
+            )
+        elif normalizer is not None and token.normalized:
+            reasons[content] = (
+                f"{content!r} is matched after the {normalizer.get('type')} normalizer"
+            )
+        elif content in overlapping:
+            reasons[content] = (
+                f"{content!r} overlaps the added token {overlapping[content]!r}"
+            )
+    return reasons
+
+
+def boundary_tokens(tokenizer: Tokenizer) -> list[str]:
+    """The added tokens of `tokenizer` that a prompt can be cut at."""
+    reasons = _token_reasons(tokenizer, json.loads(tokenizer.to_str()))
+    return [c for c in _added_tokens(tokenizer) if c not in reasons]
+
+
 def unsafe_reason(tokenizer: Tokenizer, boundary_tokens: Iterable[str]) -> str | None:
     """Why splicing ids at `boundary_tokens` could differ from a full encode."""
-    config = json.loads(tokenizer.to_str())
-    normalizer = config.get("normalizer")
-    if normalizer is not None and normalizer != {
-        "type": "Sequence",
-        "normalizers": [],
-    }:
-        return f"the tokenizer has a normalizer ({normalizer.get('type')})"
     if tokenizer.encode_special_tokens:
         return "the tokenizer splits special tokens as text"
+    config = json.loads(tokenizer.to_str())
     if first_only := _first_only_pre_tokenizer(config.get("pre_tokenizer")):
         return f"the {first_only} pre-tokenizer prepends to the first segment only"
-    added = {t.content: t for t in tokenizer.get_added_tokens_decoder().values()}
+    added = _added_tokens(tokenizer)
+    reasons = _token_reasons(tokenizer, config)
     for content in boundary_tokens:
-        token = added.get(content)
-        if token is None:
+        if content not in added:
             return f"{content!r} is not an added token"
-        if token.lstrip or token.rstrip or token.single_word:
-            return f"{content!r} strips whitespace or matches whole words only"
-        other = next((o for o in added if _overlaps(content, o)), None)
-        if other is not None:
-            return f"{content!r} overlaps the added token {other!r}"
+        if content in reasons:
+            return reasons[content]
+    return None
+
+
+_PROBE_CONTEXTS = (("Hi there", " hello\n world"), ("\n\n", "  x1 é"))
+
+
+def splice_mismatch(
+    encode: Callable[[str], list[int]], boundary_tokens: Iterable[str]
+) -> str | None:
+    """A boundary token after which `encode` of the rest alone differs from
+    a full encode, as a tokenizer's own wrapping of the encode could make it."""
+    for before, after in _PROBE_CONTEXTS:
+        tail = encode(after)
+        for content in boundary_tokens:
+            head = before + content
+            if encode(head) + tail != encode(head + after):
+                return f"the text after {content!r} encodes differently alone"
     return None
 
 
@@ -485,6 +555,36 @@ def make_prefix_token_store() -> PrefixTokenStore | RemotePrefixTokenStore | Non
     return _local_store()
 
 
+def make_prefix_token_cache(tokenizer: object) -> "PrefixTokenCache | None":
+    """A cache for `tokenizer` when VLLM_PREFIX_TOKEN_CACHE_MB is set and
+    splicing its ids at its added tokens gives a full encode."""
+    store = make_prefix_token_store()
+    if store is None or tokenizer is None:
+        return None
+    backend = getattr(tokenizer, "backend_tokenizer", None)
+    if not isinstance(backend, Tokenizer):
+        logger.warning(
+            "Prefix token cache disabled: %s is not a fast tokenizer",
+            type(tokenizer).__name__,
+        )
+        return None
+
+    def encode(text: str) -> list[int]:
+        return tokenizer(text, add_special_tokens=False)["input_ids"]  # type: ignore[operator]
+
+    bounds = boundary_tokens(backend)
+    reason = (
+        "the tokenizer has no added tokens to cut at"
+        if not bounds
+        else unsafe_reason(backend, bounds) or splice_mismatch(encode, bounds)
+    )
+    if reason is not None:
+        logger.warning("Prefix token cache disabled: %s", reason)
+        return None
+    logger.info("Prefix token cache cuts prompts at %d added tokens", len(bounds))
+    return PrefixTokenCache(backend, bounds, store)
+
+
 class PrefixTokenCache:
     """Tokenizes a prompt after the longest prefix `store` holds ids for.
 
@@ -502,14 +602,17 @@ class PrefixTokenCache:
         boundary_tokens: Iterable[str],
         store: PrefixTokenStore | RemotePrefixTokenStore,
     ) -> None:
-        self._patterns: list[tuple[bytes, int]] = []
+        self._ids_of: dict[bytes, int] = {}
         for content in boundary_tokens:
             tid = tokenizer.token_to_id(content)
             if tid is None:
                 raise ValueError(f"{content!r} is not in the vocabulary")
-            self._patterns.append((content.encode(), tid))
+            self._ids_of[content.encode()] = tid
+        # One pass for any number of boundaries; unsafe_reason rules out two
+        # that could match at one place, so the order does not matter.
+        self._pattern = re.compile(b"|".join(map(re.escape, self._ids_of)))
         self._boundary_ids = np.array(
-            sorted({tid for _, tid in self._patterns}), dtype=np.uint32
+            sorted(set(self._ids_of.values())), dtype=np.uint32
         )
         self.store = store
         self.lookups = 0
@@ -578,15 +681,7 @@ class PrefixTokenCache:
 
     def _boundaries(self, data: bytes) -> list[tuple[int, int]]:
         """(end offset, token id) of each boundary string in `data`, in order."""
-        found: list[tuple[int, int]] = []
-        for pattern, tid in self._patterns:
-            step = len(pattern)
-            start = data.find(pattern)
-            while start >= 0:
-                found.append((start + step, tid))
-                start = data.find(pattern, start + step)
-        found.sort()
-        return found
+        return [(m.end(), self._ids_of[m[0]]) for m in self._pattern.finditer(data)]
 
     @staticmethod
     def _keys(

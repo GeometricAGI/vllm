@@ -21,23 +21,47 @@ from tokenizers import (
 )
 from transformers import TokenizersBackend
 
-import vllm.renderers.deepseek_v4 as deepseek_v4_renderer
 from vllm import envs
 from vllm.renderers.base import BaseRenderer
-from vllm.renderers.deepseek_v4 import _V41_BOUNDARY_TOKENS, DeepseekV41Renderer
+from vllm.renderers.deepseek_v4 import DeepseekV41Renderer
+from vllm.renderers.hf import HfRenderer
 from vllm.renderers.params import TokenizeParams
 from vllm.renderers.registry import RENDERER_REGISTRY
+from vllm.tokenizers import get_tokenizer
 from vllm.tokenizers.deepseek_v41 import get_deepseek_v41_tokenizer
-from vllm.tokenizers.deepseek_v41_encoding import bos_token, dsml_token
+from vllm.tokenizers.deepseek_v41_encoding import (
+    ASSISTANT_SP_TOKEN,
+    LATEST_REMINDER_SP_TOKEN,
+    SYSTEM_SP_TOKEN,
+    USER_SP_TOKEN,
+    bos_token,
+    dsml_token,
+    eos_token,
+    thinking_end_token,
+    thinking_start_token,
+)
 from vllm.tokenizers.prefix_token_cache import (
     STORE_PATH_ENV,
     PrefixTokenCache,
     PrefixTokenStore,
     RemotePrefixTokenStore,
+    boundary_tokens,
+    make_prefix_token_cache,
     make_prefix_token_store,
     serve_prefix_token_store,
+    splice_mismatch,
     start_shared_prefix_token_store,
     unsafe_reason,
+)
+
+V41_TURN_TOKENS = (
+    SYSTEM_SP_TOKEN,
+    USER_SP_TOKEN,
+    ASSISTANT_SP_TOKEN,
+    LATEST_REMINDER_SP_TOKEN,
+    thinking_start_token,
+    thinking_end_token,
+    eos_token,
 )
 
 TOOLS = [
@@ -55,7 +79,11 @@ TOOLS = [
 ]
 
 
-def _session(tools: bool, task: str = "Fix the bug in main.py 123"):
+def _session(
+    tools: bool,
+    task: str = "Fix the bug in main.py 123",
+    arguments=json.dumps,
+):
     """Each request of an agent session, which resends its whole history."""
     messages: list[dict] = [
         {"role": "system", "content": "You are a coding agent.\n"},
@@ -68,7 +96,7 @@ def _session(tools: bool, task: str = "Fix the bug in main.py 123"):
             "type": "function",
             "function": {
                 "name": "read_file",
-                "arguments": json.dumps({"path": f"src/{turn}.py"}),
+                "arguments": arguments({"path": f"src/{turn}.py"}),
             },
         }
         messages.append(
@@ -120,7 +148,7 @@ def hf_tokenizer():
         ),
     )
     raw.add_special_tokens([bos_token])
-    raw.add_tokens([*_V41_BOUNDARY_TOKENS, dsml_token])
+    raw.add_tokens([*V41_TURN_TOKENS, dsml_token])
     return TokenizersBackend(tokenizer_object=raw)
 
 
@@ -129,9 +157,10 @@ def _encode(tokenizer):
 
 
 def _cache(hf_tokenizer, max_bytes=2**30, store=None):
+    backend = hf_tokenizer.backend_tokenizer
     return PrefixTokenCache(
-        hf_tokenizer.backend_tokenizer,
-        _V41_BOUNDARY_TOKENS,
+        backend,
+        boundary_tokens(backend),
         store if store is not None else PrefixTokenStore(max_bytes, ttl_s=1800),
     )
 
@@ -313,6 +342,14 @@ def _tokenizer(*added: AddedToken, normalizer=None, pre_tokenizer=None) -> Token
             _tokenizer(AddedToken("<u>"), normalizer=normalizers.Lowercase()),
             "normalizer",
         ),
+        # Matched before normalizing, so each side is normalized on its own.
+        (
+            _tokenizer(
+                AddedToken("<u>", normalized=False),
+                normalizer=normalizers.Lowercase(),
+            ),
+            None,
+        ),
         (_tokenizer(AddedToken("<u>", rstrip=True)), "strips whitespace"),
         (_tokenizer(AddedToken("<u>"), AddedToken("<u>x")), "overlaps"),
         (_tokenizer(AddedToken("<u>"), AddedToken("a<u")), "overlaps"),
@@ -349,6 +386,53 @@ def test_unsafe_reason(tokenizer, reason):
         assert found is None
     else:
         assert found is not None and reason in found
+
+
+def test_boundary_tokens_leave_out_the_unsafe_added_tokens():
+    tokenizer = _tokenizer(
+        AddedToken("<u>", normalized=False),
+        AddedToken("<v>", rstrip=True),
+        AddedToken("<w>"),
+        AddedToken("a<w"),
+        AddedToken("<n>", normalized=True),
+        normalizer=normalizers.NFC(),
+    )
+    assert boundary_tokens(tokenizer) == ["<u>"]
+
+
+def test_splice_mismatch_catches_an_encode_that_depends_on_position(hf_tokenizer):
+    encode = _encode(hf_tokenizer)
+    assert splice_mismatch(encode, [USER_SP_TOKEN]) is None
+    # As a wrapper that adds a space before the whole text would.
+    prefixed = lambda t: encode(" " + t)  # noqa: E731
+    assert USER_SP_TOKEN in str(splice_mismatch(prefixed, [USER_SP_TOKEN]))
+
+
+def test_a_tokenizer_without_a_fast_backend_gets_no_cache(monkeypatch):
+    monkeypatch.delenv(STORE_PATH_ENV, raising=False)
+    monkeypatch.setenv("VLLM_PREFIX_TOKEN_CACHE_MB", "1")
+    warn = Mock()
+    monkeypatch.setattr("vllm.tokenizers.prefix_token_cache.logger.warning", warn)
+    assert make_prefix_token_cache(SimpleNamespace()) is None
+    assert "not a fast tokenizer" in warn.call_args.args[0]
+
+
+def test_a_wrapper_that_encodes_by_position_gets_no_cache(hf_tokenizer, monkeypatch):
+    # Its backend passes unsafe_reason; only encoding through it shows that
+    # it adds a space before the whole text.
+    class Prefixing:
+        backend_tokenizer = hf_tokenizer.backend_tokenizer
+
+        def __call__(self, text, **kwargs):
+            return hf_tokenizer(" " + text, **kwargs)
+
+    monkeypatch.delenv(STORE_PATH_ENV, raising=False)
+    monkeypatch.setenv("VLLM_PREFIX_TOKEN_CACHE_MB", "1")
+    warn = Mock()
+    monkeypatch.setattr("vllm.tokenizers.prefix_token_cache.logger.warning", warn)
+    assert make_prefix_token_cache(hf_tokenizer) is not None
+    assert make_prefix_token_cache(Prefixing()) is None
+    assert "encodes differently alone" in warn.call_args.args[1]
 
 
 def test_unsafe_reason_refuses_special_tokens_split_as_text():
@@ -399,17 +483,17 @@ def test_renderer_caches_only_for_a_safe_tokenizer(hf_tokenizer, monkeypatch):
     monkeypatch.delenv(STORE_PATH_ENV, raising=False)
     monkeypatch.setenv("VLLM_PREFIX_TOKEN_CACHE_MB", "1")
     warn = Mock()
-    monkeypatch.setattr(deepseek_v4_renderer.logger, "warning", warn)
+    monkeypatch.setattr("vllm.tokenizers.prefix_token_cache.logger.warning", warn)
     safe = _constructed_renderer(get_deepseek_v41_tokenizer(hf_tokenizer))
     assert isinstance(safe._prefix_token_cache, PrefixTokenCache)
     warn.assert_not_called()
 
     raw = Tokenizer.from_str(hf_tokenizer.backend_tokenizer.to_str())
-    raw.normalizer = normalizers.Lowercase()
-    lowercase = TokenizersBackend(tokenizer_object=raw)
-    unsafe = _constructed_renderer(get_deepseek_v41_tokenizer(lowercase))
+    raw.pre_tokenizer = pre_tokenizers.Metaspace(prepend_scheme="first")
+    first_only = TokenizersBackend(tokenizer_object=raw)
+    unsafe = _constructed_renderer(get_deepseek_v41_tokenizer(first_only))
     assert unsafe._prefix_token_cache is None
-    assert "normalizer" in warn.call_args.args[1]
+    assert "first segment" in warn.call_args.args[1]
 
 
 def test_renderer_falls_back_when_reuse_would_truncate(hf_tokenizer):
@@ -592,3 +676,58 @@ def test_cache_settings_are_known_and_not_compile_factors():
     for name in names:
         assert name in envs.environment_variables
         assert name not in factors
+
+
+@pytest.fixture(scope="module")
+def glm_tokenizer():
+    return get_tokenizer("zai-org/GLM-5.3-Flash")
+
+
+@pytest.mark.parametrize("clear_thinking", [False, True])
+@pytest.mark.parametrize("tools", [True, False], ids=["tools", "no_tools"])
+def test_glm_turns_reuse_through_the_hf_renderer(
+    glm_tokenizer, monkeypatch, tools, clear_thinking
+):
+    # GLM keeps earlier reasoning by default, so every turn extends the last.
+    # clear_thinking drops it once a user speaks, so those turns reuse less.
+    monkeypatch.delenv(STORE_PATH_ENV, raising=False)
+    monkeypatch.setenv("VLLM_PREFIX_TOKEN_CACHE_MB", "1")
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            renderer_num_workers=1,
+            supports_multimodal_inputs=False,
+            multimodal_config=None,
+            hf_config=SimpleNamespace(),
+        ),
+        parallel_config=SimpleNamespace(_api_process_rank=0),
+    )
+    renderer = HfRenderer(config, glm_tokenizer)  # type: ignore[arg-type]
+    cache = renderer._prefix_token_cache
+    assert cache is not None
+    assert {"<|user|>", "<|assistant|>", "<think>", "</think>"} <= set(
+        boundary_tokens(glm_tokenizer.backend_tokenizer)
+    )
+    params = TokenizeParams(max_total_tokens=100_000, add_special_tokens=False)
+    encode = _encode(glm_tokenizer)
+    previous_text, previous_len, partial = None, 0, 0
+    for messages in _session(tools, arguments=dict):
+        text = glm_tokenizer.apply_chat_template(
+            messages,
+            tools=TOOLS if tools else None,
+            tokenize=False,
+            add_generation_prompt=True,
+            clear_thinking=clear_thinking,
+        )
+        reused_before = cache.reused_tokens
+        ids = renderer._tokenize_prompt({"prompt": text}, params)["prompt_token_ids"]
+        assert ids == encode(text)
+        reused = cache.reused_tokens - reused_before
+        if previous_text is None:
+            assert reused == 0
+        elif text.startswith(previous_text):
+            assert reused == previous_len
+        else:
+            partial += 1
+            assert 0 < reused < previous_len
+        previous_text, previous_len = text, len(ids)
+    assert partial == (2 if tools and clear_thinking else 0)

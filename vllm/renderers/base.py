@@ -48,6 +48,10 @@ from vllm.multimodal.processing import BaseMultiModalProcessor
 from vllm.multimodal.processing import ProcessorInputs as MMProcessorInputs
 from vllm.multimodal.registry import MultiModalTimingRegistry
 from vllm.tokenizers import TokenizerLike
+from vllm.tokenizers.prefix_token_cache import (
+    PrefixTokenCache,
+    make_prefix_token_cache,
+)
 from vllm.utils.async_utils import make_async
 from vllm.utils.counter import AtomicCounter
 from vllm.utils.torch_utils import set_default_torch_num_threads
@@ -104,6 +108,8 @@ class _SwappableExecutor(Executor):
 
 
 class BaseRenderer(ABC, Generic[_T]):
+    _prefix_token_cache: PrefixTokenCache | None = None
+
     def __init__(self, config: "VllmConfig", tokenizer: _T | None) -> None:
         super().__init__()
 
@@ -116,6 +122,7 @@ class BaseRenderer(ABC, Generic[_T]):
         self._finalizer = weakref.finalize(self, self._resources.close)
 
         self.tokenizer = tokenizer
+        self._prefix_token_cache = make_prefix_token_cache(tokenizer)
 
         # Background multimodal warmup task (a future returned by
         # _mm_executor) so it overlaps engine-core initialization while
@@ -672,6 +679,16 @@ class BaseRenderer(ABC, Generic[_T]):
         tokenizer = self.get_tokenizer()
         want_offsets = self._wants_offsets(prompt, params)
         kwargs = params.get_encode_kwargs()
+        cache = self._prefix_token_cache
+        if cache is not None and not want_offsets and not kwargs["add_special_tokens"]:
+            token_ids = cache.encode(
+                prompt["prompt"],
+                lambda text: tokenizer(text, **kwargs)["input_ids"],
+                salt=prompt.get("cache_salt"),
+                max_length=kwargs.get("max_length") if kwargs["truncation"] else None,
+            )
+            if token_ids is not None:
+                return self._build_tokens_prompt(token_ids, prompt)
         if want_offsets:
             kwargs = {**kwargs, "return_offsets_mapping": True}
         encoding = tokenizer(prompt["prompt"], **kwargs)
@@ -870,7 +887,7 @@ class BaseRenderer(ABC, Generic[_T]):
         if salt is None:
             return list(prompts)
         return [
-            {**prompt, "cache_salt": salt}  # type: ignore[misc]
+            {**prompt, "cache_salt": salt}  # type: ignore[misc, typeddict-item]
             if isinstance(prompt.get("prompt"), str)
             else prompt
             for prompt in prompts

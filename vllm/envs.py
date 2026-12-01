@@ -2082,7 +2082,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         int(os.getenv("VLLM_ENABLE_COHERE_API", "0"))
     ),
     # Memory, in MiB, for the token ids of recent chat prompts, so a turn that
-    # repeats a previous prompt tokenizes only what it adds. DeepSeek V4.1 only.
+    # repeats a previous prompt tokenizes only what it adds. For Hugging Face
+    # fast tokenizers whose added tokens can be cut at; others log why not.
     # With more than one API server, the launcher holds it for all of them.
     # Default off (0).
     "VLLM_PREFIX_TOKEN_CACHE_MB": lambda: int(
