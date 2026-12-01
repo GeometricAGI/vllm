@@ -107,6 +107,26 @@ runs):
 1,590 requests per arm with no failures. Most of this load is prompt processing, so a 2.4× faster
 decode kernel gives about 8% end to end.
 
+**MTP acceptance on a chat corpus (RTX PRO 6000, 2026-12-01)**
+
+The corpus is 1,000 multi-turn UltraChat conversations (test split, 3.2 user turns on average,
+prompts median 874 and p90 1,665 tokens), each cut before its last assistant turn. Served with
+the Brave RTX profile flags (MTP 3, FP8 KV, FlashInfer, 16K step, prefix caching off), 48
+concurrent, thinking off, 1,024 new tokens at most. Two rounds with the GPUs swapped.
+Acceptance comes from the engine's `spec_decode` counters.
+
+| Sampling | Run | Acceptance | Accepted per step | Position 1 / 2 / 3 | Wall time |
+|---|---|---|---|---|---|
+| temp 1.0, top-p 0.95, top-k 20 | off A / off B | 48.54% / 48.19% | 1.456 / 1.446 | 70.5/45.8/29.2 / 70.3/45.4/28.9% | 367 / 369 s |
+| | on A / on B | 48.49% / 48.58% | 1.455 / 1.457 | 70.5/45.8/29.1 / 70.6/45.9/29.2% | 299 / 298 s |
+| greedy | off A / off B | 56.97% / 57.09% | 1.709 / 1.713 | 78.7/55.1/37.1 / 78.7/55.4/37.2% | 331 / 328 s |
+| | on A / on B | 56.97% / 57.02% | 1.709 / 1.711 | 78.5/55.2/37.2 / 78.7/55.3/37.1% | 271 / 271 s |
+
+- **Acceptance is unchanged.** The on runs fall within the spread of the two off runs.
+- **Clean:** 8,000 requests with no errors, empty answers, NaNs or tracebacks.
+- **Speed:** on this decode-heavy chat load each pass takes about 18–19% less time with deferred
+  commit on (on either GPU), against about 8% on the 10K-token search load.
+
 **B300 (sm_100), verda-b300-1, 2026-12-01**
 
 Image: the vLLM 0.34.0+geo.1 GLM serving image with this branch's Python files overlaid. Flags:
