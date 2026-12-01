@@ -96,10 +96,14 @@ decode kernel gives about 8% end to end.
 
 **Not done**
 
-- **Run-to-run reproducibility.** Baseline greedy output is not reproducible once requests reuse
-  batch rows: the same batch run second in one engine matched 0/48, diverging at token 1–4, but
-  48/48 when it was the first workload. One deferred run diverged likewise (43/48). This looks
-  pre-existing and is not explained yet.
+- **Run-to-run reproducibility, explained (2026-12-01).** Greedy output of the *stock* engine does
+  not repeat when async scheduling, the multiprocess engine core and MTP are all on, because the
+  step schedule then depends on timing and the engine is not batch-invariant. bf16, W4A16 and
+  W4A4 all show it, W4A4 most. Turning off any one of the three makes it reproducible. Every
+  variant is equally close to a single-request reference, so none is a wrong result, and nothing
+  leaks between requests. Greedy A/B tests must therefore run in-process or with async scheduling
+  off; the identity results above were taken that way, or as the engine's first workload. Full
+  write-up: geo-quant `docs/log/2026-12-01-served-nondeterminism-async-mtp.md`.
 - **Prefix caching.** Supporting it would mean materialising before the align-mode block copies.
 - **Fewer state slots.** `num_speculative_blocks = 0` would free 3 of the 4 state blocks per request,
   about 430 MiB each.
