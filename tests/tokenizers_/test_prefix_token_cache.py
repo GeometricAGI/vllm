@@ -1,13 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import hashlib
 import json
 import os
 import shutil
 import socket
+import struct
 import tempfile
 import threading
 import time
+import tracemalloc
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import Mock
@@ -411,13 +414,49 @@ def test_splice_mismatch_catches_an_encode_that_depends_on_position(hf_tokenizer
     assert USER_SP_TOKEN in str(splice_mismatch(prefixed, [USER_SP_TOKEN]))
 
 
+def _sweepers() -> int:
+    return sum(t.name == "prefix-token-store-ttl" for t in threading.enumerate())
+
+
 def test_a_tokenizer_without_a_fast_backend_gets_no_cache(monkeypatch):
     monkeypatch.delenv(STORE_PATH_ENV, raising=False)
     monkeypatch.setenv("VLLM_PREFIX_TOKEN_CACHE_MB", "1")
     warn = Mock()
     monkeypatch.setattr("vllm.tokenizers.prefix_token_cache.logger.warning", warn)
+    sweepers = _sweepers()
     assert make_prefix_token_cache(SimpleNamespace()) is None
     assert "not a fast tokenizer" in warn.call_args.args[0]
+    # Nor a store, whose sweeper would run on for nothing.
+    assert _sweepers() == sweepers
+
+
+def test_a_single_word_token_rules_out_boundaries_ending_in_a_word():
+    # In the full text "word" follows "t", so it is not matched as a token;
+    # in a tail cut after "<b>assistant" it would start the text, and be.
+    raw = Tokenizer(models.BPE())
+    raw.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    raw.train_from_iterator(
+        ["hi there assistant word words hello"] * 20,
+        trainers.BpeTrainer(
+            vocab_size=300,
+            initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
+            show_progress=False,
+        ),
+    )
+    raw.add_tokens(
+        [
+            AddedToken("<b>assistant", normalized=False),
+            AddedToken("<c>", normalized=False),
+            AddedToken("word", single_word=True, normalized=False),
+        ]
+    )
+    assert boundary_tokens(raw) == ["<c>"]
+    assert "single-word" in str(unsafe_reason(raw, ["<b>assistant"]))
+    encode = lambda t: raw.encode(t).ids  # noqa: E731
+    cache = PrefixTokenCache(raw, ["<c>"], PrefixTokenStore(2**20, ttl_s=1800))
+    for text in ("hi<c><b>assistant", "hi<c><b>assistantword"):
+        assert cache.encode(text, encode) == encode(text)
+    assert cache.hits == 1
 
 
 def test_a_wrapper_that_encodes_by_position_gets_no_cache(hf_tokenizer, monkeypatch):
@@ -564,6 +603,22 @@ def test_store_ignores_a_base_past_its_own_keys():
     assert len(store) == 1
 
 
+def test_the_budget_counts_all_of_a_boundary(monkeypatch):
+    # A prompt with a boundary after every token costs the most per id.
+    n = 20_000
+    tracemalloc.start()
+    try:
+        store = PrefixTokenStore(2**34, ttl_s=1800)
+        before = tracemalloc.get_traced_memory()[0]
+        keys = [hashlib.sha256(str(i).encode()).digest() for i in range(n)]
+        store.store(keys, None, list(range(1, n + 1)), bytes(4 * n))
+        del keys
+        held = tracemalloc.get_traced_memory()[0] - before
+    finally:
+        tracemalloc.stop()
+    assert held <= store.nbytes
+
+
 def test_ttl_zero_keeps_prompts_until_the_budget(monkeypatch):
     monkeypatch.delenv(STORE_PATH_ENV, raising=False)
     monkeypatch.setenv("VLLM_PREFIX_TOKEN_CACHE_MB", "1")
@@ -668,6 +723,29 @@ def test_each_store_outage_is_logged(monkeypatch, socket_dir):
     worker.start()
     worker.join()
     assert warn.call_count == 2
+
+
+def test_a_reply_too_large_to_be_real_is_refused(monkeypatch, socket_dir):
+    warn = Mock()
+    monkeypatch.setattr("vllm.tokenizers.prefix_token_cache.logger.warning", warn)
+    path = os.path.join(socket_dir, "s")
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(path)
+        listener.listen()
+
+        def reply() -> None:
+            conn, _ = listener.accept()
+            with conn:
+                conn.recv(1 + 4 + 32)
+                conn.sendall(struct.pack("<qII", 0, 0, 0xFFFFFFFF))
+                conn.recv(1)
+
+        server = threading.Thread(target=reply)
+        server.start()
+        remote = RemotePrefixTokenStore(path)
+        assert remote.lookup([b"k" * 32]) is None
+        server.join()
+    assert "items" in str(warn.call_args_list[0].args[1])
 
 
 def test_the_cache_logs_how_many_tokens_it_reused(hf_tokenizer, monkeypatch):

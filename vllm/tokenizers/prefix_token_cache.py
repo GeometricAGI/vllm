@@ -59,8 +59,9 @@ logger = init_logger(__name__)
 STORE_PATH_ENV = "VLLM_PREFIX_TOKEN_STORE"
 
 _KEY_BYTES = hashlib.sha256().digest_size
-# Index overhead per boundary: a 32-byte digest, its dict slot and tuple.
-_BYTES_PER_BOUNDARY = 160
+# Memory per boundary besides its ids: the 32-byte digest object, its list and
+# index slots, the index's tuple and the token end. Measured 184 to 233 bytes.
+_BYTES_PER_BOUNDARY = 256
 _LOG_EVERY = 1000
 # More keys or ids than a 1M-token prompt can have is a broken peer.
 _MAX_ITEMS = 1 << 24
@@ -139,6 +140,9 @@ def _token_reasons(tokenizer: Tokenizer, config: dict) -> dict[str, str]:
         normalizer = None
     added = _added_tokens(tokenizer)
     overlapping = _overlapping(list(added))
+    # A single-word token right after a boundary that ends in a word character
+    # does not match in the full text, but would at the start of the tail.
+    single_word = next((c for c, t in added.items() if t.single_word), None)
     reasons: dict[str, str] = {}
     for content, token in added.items():
         if not content:
@@ -146,6 +150,11 @@ def _token_reasons(tokenizer: Tokenizer, config: dict) -> dict[str, str]:
         elif token.lstrip or token.rstrip or token.single_word:
             reasons[content] = (
                 f"{content!r} strips whitespace or matches whole words only"
+            )
+        elif single_word is not None and re.match(r"\w", content[-1]):
+            reasons[content] = (
+                f"{content!r} ends in a word character, which stops the "
+                f"single-word token {single_word!r} matching after it"
             )
         elif normalizer is not None and token.normalized:
             reasons[content] = (
@@ -396,6 +405,8 @@ class RemotePrefixTokenStore:
             entry_id, i, n = struct.unpack("<qII", _recv_exactly(sock, 16))
             if entry_id < 0:
                 return None
+            if n > _MAX_ITEMS:
+                raise ValueError(f"a reply of {n} items")
             return entry_id, i, bytes(_recv_exactly(sock, 4 * n))
         except (OSError, ValueError, struct.error) as e:
             self._disconnect(e)
@@ -584,8 +595,7 @@ def make_prefix_token_store() -> PrefixTokenStore | RemotePrefixTokenStore | Non
 def make_prefix_token_cache(tokenizer: object) -> "PrefixTokenCache | None":
     """A cache for `tokenizer` when VLLM_PREFIX_TOKEN_CACHE_MB is set and
     splicing its ids at its added tokens gives a full encode."""
-    store = make_prefix_token_store()
-    if store is None or tokenizer is None:
+    if envs.VLLM_PREFIX_TOKEN_CACHE_MB <= 0 or tokenizer is None:
         return None
     backend = getattr(tokenizer, "backend_tokenizer", None)
     if not isinstance(backend, Tokenizer):
@@ -606,6 +616,9 @@ def make_prefix_token_cache(tokenizer: object) -> "PrefixTokenCache | None":
     )
     if reason is not None:
         logger.warning("Prefix token cache disabled: %s", reason)
+        return None
+    store = make_prefix_token_store()
+    if store is None:
         return None
     logger.info("Prefix token cache cuts prompts at %d added tokens", len(bounds))
     return PrefixTokenCache(backend, bounds, store)
@@ -641,6 +654,7 @@ class PrefixTokenCache:
             sorted(set(self._ids_of.values())), dtype=np.uint32
         )
         self.store = store
+        self._stats_lock = threading.Lock()
         self.lookups = 0
         self.hits = 0
         self.tokens = 0
@@ -686,18 +700,19 @@ class PrefixTokenCache:
             new_boundaries = boundaries[i + 1 :]
             keep = True
 
-        self.lookups += 1
-        self.hits += hit is not None
-        self.tokens += len(ids)
-        self.reused_tokens += head_len
-        if self.lookups % _LOG_EVERY == 0:
-            logger.info(
-                "Prefix token cache: %d of %d prompts hit, %.1f%% of their "
-                "tokens reused",
-                self.hits,
-                self.lookups,
-                100 * self.reused_tokens / max(self.tokens, 1),
-            )
+        with self._stats_lock:
+            self.lookups += 1
+            self.hits += hit is not None
+            self.tokens += len(ids)
+            self.reused_tokens += head_len
+            if self.lookups % _LOG_EVERY == 0:
+                logger.info(
+                    "Prefix token cache: %d of %d prompts hit, %.1f%% of their "
+                    "tokens reused",
+                    self.hits,
+                    self.lookups,
+                    100 * self.reused_tokens / max(self.tokens, 1),
+                )
         if not keep or not keys:
             return ids
 
