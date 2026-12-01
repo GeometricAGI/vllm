@@ -107,6 +107,22 @@ runs):
 1,590 requests per arm with no failures. Most of this load is prompt processing, so a 2.4× faster
 decode kernel gives about 8% end to end.
 
+**B300 (sm_100), verda-b300-1, 2026-12-01**
+
+Image: the vLLM 0.34.0+geo.1 GLM serving image with this branch's Python files overlaid. Flags:
+the Qwen3.8 profile's B300 settings (default attention, bf16 KV, at most 32 sequences), with
+prefix caching off in both arms.
+
+| Test | Result |
+|---|---|
+| Kernel tests vs upstream `_C` op | 37/37 bit-exact (the split-V cluster path is live here); 118 fused-kernel tests pass |
+| Engine greedy identity, async scheduling off | 48/48 pure decode, 12/12 single requests; 29/48 for the batch with a mixed step (expected, as on RTX) |
+| Throughput on the 10K-in/1K-out load, off → on | c=16: 26,538 → 26,765; c=32: 30,786 → 30,593; c=48: 30,783 → 30,588 tok/s. No measurable gain; TPOT unchanged. |
+
+B300 has several times the memory bandwidth, so the state writes this removes are not a
+bottleneck there. The change is correct on B300 but worth turning on only on bandwidth-limited
+GPUs such as the RTX PRO 6000.
+
 **Not done**
 
 - **Run-to-run reproducibility, explained (2026-12-01).** Greedy output of the *stock* engine does
@@ -122,4 +138,3 @@ decode kernel gives about 8% end to end.
   about 430 MiB each.
 - **Output-only replay.** A ReplaySSM-style kernel that writes the state only on flush is possible;
   it would not be bit-exact.
-- **B300.** Not tested; the box is shared, so it needs Deano's agreement. The longest load so far is the two golden rounds, about 45 minutes each of decode-heavy reasoning.
