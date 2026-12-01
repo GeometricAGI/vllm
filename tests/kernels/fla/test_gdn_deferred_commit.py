@@ -51,7 +51,9 @@ def _checkpoint_params(path: str, layer: int):
 
 
 class Case:
-    def __init__(self, n_req, width, H, HV, state_dtype, dt_dtype, norm_dtype, gen, real=None):
+    def __init__(
+        self, n_req, width, H, HV, state_dtype, dt_dtype, norm_dtype, gen, real=None
+    ):
         self.n_req, self.width, self.H, self.HV = n_req, width, H, HV
         n_slots = 1 + n_req * width
         self.state0 = (
@@ -66,7 +68,9 @@ class Case:
         else:
             self.a_log = torch.log(torch.rand(HV, generator=gen, device=DEV) * 15 + 1)
             self.dt_bias = torch.randn(HV, generator=gen, device=DEV).to(dt_dtype)
-            self.norm_w = (torch.rand(D, generator=gen, device=DEV) + 0.5).to(norm_dtype)
+            self.norm_w = (torch.rand(D, generator=gen, device=DEV) + 0.5).to(
+                norm_dtype
+            )
 
     def inputs(self, lens, gen):
         total = int(sum(lens))
@@ -84,8 +88,21 @@ class Case:
 def _fused(c, state, idx, acc, cu, mixed, a, b, gate, act):
     out = torch.empty(mixed.size(0), c.HV, D, device=DEV, dtype=torch.bfloat16)
     ops.fused_gdn_decode_post_conv_mtp(
-        mixed, a, b, c.a_log, c.dt_bias, idx, cu, acc, state, gate, c.norm_w,
-        out, D**-0.5, 1e-6, act,
+        mixed,
+        a,
+        b,
+        c.a_log,
+        c.dt_bias,
+        idx,
+        cu,
+        acc,
+        state,
+        gate,
+        c.norm_w,
+        out,
+        D**-0.5,
+        1e-6,
+        act,
     )
     return out
 
@@ -93,8 +110,21 @@ def _fused(c, state, idx, acc, cu, mixed, a, b, gate, act):
 def _deferred(c, state, idx, acc, cu, mixed, a, b, gate, act):
     out = torch.empty(mixed.size(0), c.HV, D, device=DEV, dtype=torch.bfloat16)
     dc.decode(
-        mixed, a, b, c.a_log, c.dt_bias, idx, cu, acc, state, gate, c.norm_w,
-        out, D**-0.5, 1e-6, act,
+        mixed,
+        a,
+        b,
+        c.a_log,
+        c.dt_bias,
+        idx,
+        cu,
+        acc,
+        state,
+        gate,
+        c.norm_w,
+        out,
+        D**-0.5,
+        1e-6,
+        act,
     )
     return out
 
@@ -103,9 +133,21 @@ def _bits(t):
     return t.view(torch.int16) if t.element_size() == 2 else t.view(torch.int32)
 
 
-def run_case(n_req, width, H=16, HV=48, state_dtype=torch.float32,
-             dt_dtype=torch.bfloat16, norm_dtype=torch.bfloat16, act="silu",
-             steps=24, fallback_p=0.25, var_len=True, pad=0, seed=0):
+def run_case(
+    n_req,
+    width,
+    H=16,
+    HV=48,
+    state_dtype=torch.float32,
+    dt_dtype=torch.bfloat16,
+    norm_dtype=torch.bfloat16,
+    act="silu",
+    steps=24,
+    fallback_p=0.25,
+    var_len=True,
+    pad=0,
+    seed=0,
+):
     gen = torch.Generator(device=DEV).manual_seed(seed)
     real = None
     ckpt = os.environ.get("GDN_DEFERRED_CHECKPOINT")
@@ -119,13 +161,16 @@ def run_case(n_req, width, H=16, HV=48, state_dtype=torch.float32,
     for step in range(steps):
         lens = (
             torch.randint(1, width + 1, (n_req,), generator=gen, device=DEV).tolist()
-            if var_len else [width] * n_req
+            if var_len
+            else [width] * n_req
         )
         idx, acc_in = c.idx, acc
         if pad:
             # CUDA-graph padding: trailing rows with no tokens, null slots, accepted 1.
             lens = lens + [0] * pad
-            idx = torch.cat([c.idx, torch.zeros(pad, width, dtype=torch.int32, device=DEV)])
+            idx = torch.cat(
+                [c.idx, torch.zeros(pad, width, dtype=torch.int32, device=DEV)]
+            )
             acc_in = torch.cat([acc, torch.ones(pad, dtype=torch.int32, device=DEV)])
         cu, mixed, a, b, gate = c.inputs(lens, gen)
         out_ref = _fused(c, ref_state, idx, acc_in, cu, mixed, a, b, gate, act)
@@ -145,15 +190,18 @@ def run_case(n_req, width, H=16, HV=48, state_dtype=torch.float32,
             )
         lens_t = torch.tensor(lens[:n_req], device=DEV, dtype=torch.int32)
         acc = torch.minimum(
-            torch.randint(1, width + 1, (n_req,), generator=gen, device=DEV,
-                          dtype=torch.int32),
+            torch.randint(
+                1, width + 1, (n_req,), generator=gen, device=DEV, dtype=torch.int32
+            ),
             lens_t,
         )
     dc.materialize(c.idx, acc, def_state)
     torch.cuda.synchronize()
     rows = torch.arange(n_req, device=DEV)
     src = c.idx[rows, (acc - 1).long()].long()
-    assert torch.equal(_bits(ref_state[src]), _bits(def_state[src])), "final states differ"
+    assert torch.equal(_bits(ref_state[src]), _bits(def_state[src])), (
+        "final states differ"
+    )
     assert torch.isfinite(def_state[src].float()).all()
     return fallbacks
 

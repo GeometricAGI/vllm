@@ -9,10 +9,10 @@ first verify token (always accepted), into ``slot[0]``; the drafts' inputs go to
 layout, including steps that take the Triton spec-decode path, which
 :func:`materialize` prepares and :func:`save_drafts` closes.
 
-The kernels live in ``gdn_deferred_commit.cu`` and are compiled on first use with
-``torch.utils.cpp_extension`` (cached in ``VLLM_GDN_DEFERRED_COMMIT_BUILD_DIR``,
-default ``~/.cache/vllm/gdn_deferred_commit``), so a release that runs upstream's
-precompiled ``_C`` stays unchanged.
+The kernels' CUDA source is in ``gdn_deferred_commit_cuda.py`` and is compiled on
+first use with ``torch.utils.cpp_extension.load_inline`` (cached in
+``VLLM_GDN_DEFERRED_COMMIT_BUILD_DIR``, default ``~/.cache/vllm/gdn_deferred_commit``),
+so a release that runs upstream's precompiled ``_C`` stays unchanged.
 """
 
 import os
@@ -21,26 +21,33 @@ from pathlib import Path
 
 import torch
 
-_SOURCE = Path(__file__).with_name("gdn_deferred_commit.cu")
 MAX_DRAFT_TOKENS = 4  # 2 * (drafts + 1) - 1 <= 9 tokens per step
 
 
 @cache
 def _ext():
-    from torch.utils.cpp_extension import load
+    from torch.utils.cpp_extension import load_inline
+
+    from vllm.model_executor.layers.mamba.ops.gdn_deferred_commit_cuda import (
+        CUDA_SOURCE,
+    )
 
     major, minor = torch.cuda.get_device_capability()
     arch = f"{major}{minor}"
-    build_dir = Path(
-        os.environ.get(
-            "VLLM_GDN_DEFERRED_COMMIT_BUILD_DIR",
-            Path.home() / ".cache" / "vllm" / "gdn_deferred_commit",
+    build_dir = (
+        Path(
+            os.environ.get(
+                "VLLM_GDN_DEFERRED_COMMIT_BUILD_DIR",
+                Path.home() / ".cache" / "vllm" / "gdn_deferred_commit",
+            )
         )
-    ) / f"sm{arch}"
+        / f"sm{arch}"
+    )
     build_dir.mkdir(parents=True, exist_ok=True)
-    return load(
+    return load_inline(
         name=f"vllm_gdn_deferred_commit_sm{arch}",
-        sources=[str(_SOURCE)],
+        cpp_sources="",  # the CUDA source defines its own Python bindings
+        cuda_sources=[CUDA_SOURCE],
         # Same math flags as the fused kernel (CMakeLists.txt: --use_fast_math),
         # which the bit-exactness against it depends on.
         extra_cuda_cflags=[

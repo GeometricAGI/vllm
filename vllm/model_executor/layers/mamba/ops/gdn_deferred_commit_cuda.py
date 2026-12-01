@@ -1,4 +1,15 @@
-/*
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# ruff: noqa: E501  (CUDA source in a string, formatted to clang-format's width)
+"""CUDA source of the GDN deferred-commit kernels (VLLM_GDN_DEFERRED_STATE_COMMIT=1).
+
+gdn_deferred_commit.py compiles this with torch.utils.cpp_extension.load_inline on first use.
+It is Python source rather than a .cu file on purpose: setup.py never builds it, so a release
+that installs upstream's precompiled _C still has upstream's native sources (the image recipes
+check exactly that), and it ships with the package without a package_data entry.
+"""
+
+CUDA_SOURCE = r"""/*
  * SPDX-License-Identifier: Apache-2.0
  * SPDX-FileCopyrightText: Copyright contributors to the vLLM project
  *
@@ -895,3 +906,4 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("materialize", &materialize, "Write the accepted state into slot[accepted - 1]");
   m.def("save_drafts", &save_drafts, "Store a window's draft inputs in slot[1]");
 }
+"""
