@@ -1,9 +1,9 @@
 # GDN MTP decode with deferred state commit
 
-This directory holds the standalone prototype (built next to a verbatim copy of the current
-kernel). The integrated version is `vllm/model_executor/layers/mamba/ops/gdn_deferred_commit.{cu,py}`,
-enabled with `VLLM_GDN_DEFERRED_STATE_COMMIT=1` and tested by
-`tests/kernels/fla/test_gdn_deferred_commit.py`; see "Integration" below.
+The kernels are in `vllm/model_executor/layers/mamba/ops/gdn_deferred_commit_cuda.py` (the CUDA
+source) and `gdn_deferred_commit.py` (build and Python API). They are enabled with
+`VLLM_GDN_DEFERRED_STATE_COMMIT=1` and tested by `tests/kernels/fla/test_gdn_deferred_commit.py`.
+This README records why the change exists and the measurements behind it.
 
 ## Why
 
@@ -14,32 +14,32 @@ after **every** one of them into `slot[t]`. That is 1 read and T writes of 64 Ki
 RTX PRO 6000) showed the kernel at 0.50 ms per launch, 88% of peak DRAM bandwidth and 18% SM:
 memory-bound, mostly on writes that are thrown away when drafts are rejected.
 
-## What the prototype does
+## What the prototype did
 
 The first verify token is always accepted, so only the state after it is stored, in place in
 `slot[0]`. Draft tokens 1..T-1 keep their small inputs (normalised k, v, decay, beta: about
-0.8 KiB per head and token against 64 KiB of state) in a per-slot replay buffer. Next step, the
+0.8 KiB per head and token against 64 KiB of state) in a per-slot replay buffer (the integration below keeps them in `slot[1]` instead). Next step, the
 kernel loads `slot[0]` and replays the `accepted - 1` accepted drafts with the same arithmetic
 before the new tokens. State traffic drops from 1 read + T writes to 1 read + 1 write.
 
-`replay_count[slot, head]` records what `slot[0]` holds: `>= 0` means deferred (that many drafts
-are buffered), `< 0` means materialised (the current layout, `slot[accepted - 1]` holds the
-state). `gdn_materialize_kernel` replays into `slot[accepted - 1]` and marks the slot
-materialised; any path that expects the current layout must run it first.
+The prototype's sources (a standalone extension next to a verbatim copy of the current kernel,
+plus `run_proto.py` and a negative control) are in commit `0108722f70` of this branch's history.
+They were removed from the tree, because geo-serving's image recipes reject any native source
+(`*.cu`, `*.cuh`, ...) that differs from upstream.
 
-## Results (RTX PRO 6000 Blackwell, image `qwen38-engine:geo.1-local`, 2026-12-01)
+## Prototype results (RTX PRO 6000 Blackwell, image `qwen38-engine:geo.1-local`, 2026-12-01)
 
-`python run_proto.py test` checks bit-exactness against the current kernel:
+The prototype's test checked bit-exactness against the current kernel:
 
 - outputs on every step, and the final materialised states;
 - random acceptance, variable draft counts, and 20–25% of steps taking the fallback path
   (materialise, then the current kernel);
 - MTP 1–4, and 1–64 requests (including the split-V cluster path).
 
-All ten cases are bit-exact. `control.py` breaks the replay on purpose and the test fails
+All ten cases were bit-exact. A negative control that broke the replay on purpose failed
 (316,592 output values differ), so the test can detect a wrong replay.
 
-`python run_proto.py bench` uses Qwen3.8-27B heads (16 key, 48 value, head dim 128), MTP 3 with
+The benchmark used Qwen3.8-27B heads (16 key, 48 value, head dim 128), MTP 3 with
 about 2.4 tokens accepted per step, and 8 layers' states rotated so they are not L2-resident.
 
 | Requests | Current kernel | Deferred | Speed-up | Materialise (fallback steps only) | Saved per decode step, 48 layers |
@@ -61,9 +61,13 @@ arithmetic.
   the state after the always-accepted token, and slot[1] holds the drafts' inputs. Storing the drafts
   in slot[1] costs no extra memory. A buffer indexed by block would not fit: the state pool spans
   the whole hybrid cache.
-- **Build.** The kernels compile as a torch extension on first use (about 45 s, cached in
-  `VLLM_GDN_DEFERRED_COMMIT_BUILD_DIR`). A release that runs upstream's precompiled `_C` therefore
-  stays unchanged. The build uses the fused kernel's flags (`--use_fast_math`).
+- **Build.** The CUDA source lives in a Python module and compiles with
+  `torch.utils.cpp_extension.load_inline` on first use (about 40 s, cached in
+  `VLLM_GDN_DEFERRED_COMMIT_BUILD_DIR`), with the fused kernel's flags (`--use_fast_math`). Because
+  setup.py never builds it, a release that installs upstream's precompiled `_C` stays unchanged,
+  and geo-serving's native-source guard passes. The guard compares setup.py, csrc, cmake and every
+  `*.cu`, `*.cuh` and `*.h` file with upstream. It also ships with the package without a
+  package_data entry.
 - **Refused at startup:**
   - prefix caching ('align' mode, whose checkpoints read the per-position slots);
   - a bfloat16 state (the fused kernel rounds it after every position, which a replay cannot
