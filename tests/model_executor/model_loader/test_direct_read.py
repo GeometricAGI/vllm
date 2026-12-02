@@ -15,7 +15,7 @@ from vllm.model_executor.model_loader.direct_read import (
     mapped_safetensors_tensors,
     read_concurrently,
     read_ranges,
-    safetensors_names_by_file,
+    safetensors_names,
 )
 from vllm.model_executor.model_loader.weight_utils import (
     filter_safetensors_files_by_weight_name,
@@ -42,7 +42,8 @@ def _filter_by_safe_open(files, is_unused):
 
 @pytest.fixture
 def checkpoint(tmp_path):
-    """Five shards, two of them with drafter weights, and their index."""
+    """Five shards, two of them with drafter weights, and an index that
+    misplaces the drafter's weights."""
     shards = {
         "model-00001-of-00005.safetensors": ["embed.weight", "layers.0.w"],
         "model-00002-of-00005.safetensors": ["layers.1.w", "mtp.0.w"],
@@ -54,72 +55,44 @@ def checkpoint(tmp_path):
     for file, names in shards.items():
         save_file({name: torch.randn(3, 5) for name in names}, tmp_path / file)
         weight_map |= dict.fromkeys(names, file)
+    weight_map |= dict.fromkeys(["mtp.0.w", "mtp.1.w", "mtp.1.norm"], file)
     (tmp_path / INDEX).write_text(json.dumps({"weight_map": weight_map}))
     return [str(tmp_path / file) for file in shards]
 
 
 class TestShardSelection:
-    def test_index_selects_the_shards_safe_open_did(self, checkpoint):
+    def test_headers_select_the_shards_safe_open_did(self, checkpoint):
+        """The shards' own headers decide, not the stale index beside them."""
         expected = _filter_by_safe_open(checkpoint, _drafter_unused)
 
-        kept = filter_safetensors_files_by_weight_name(
-            checkpoint, _drafter_unused, INDEX
-        )
+        kept = filter_safetensors_files_by_weight_name(checkpoint, _drafter_unused)
 
         assert kept == expected == [checkpoint[1], checkpoint[3]]
 
-    def test_headers_select_the_shards_safe_open_did(self, checkpoint):
-        expected = _filter_by_safe_open(checkpoint, _drafter_unused)
-
-        kept = filter_safetensors_files_by_weight_name(
-            checkpoint, _drafter_unused, index_file=None
-        )
-
-        assert kept == expected
-
-    def test_a_shard_the_index_omits_is_read_from_its_header(self, checkpoint):
-        index = os.path.join(os.path.dirname(checkpoint[0]), INDEX)
-        with open(index) as f:
-            weight_map = json.load(f)["weight_map"]
-        omitted = os.path.basename(checkpoint[3])
-        weight_map = {k: v for k, v in weight_map.items() if v != omitted}
-        with open(index, "w") as f:
-            json.dump({"weight_map": weight_map}, f)
-
-        kept = filter_safetensors_files_by_weight_name(
-            checkpoint, _drafter_unused, INDEX
-        )
-
-        assert kept == _filter_by_safe_open(checkpoint, _drafter_unused)
-
     def test_no_wanted_shard_keeps_them_all(self, checkpoint):
-        kept = filter_safetensors_files_by_weight_name(
-            checkpoint, lambda name: True, INDEX
-        )
+        kept = filter_safetensors_files_by_weight_name(checkpoint, lambda name: True)
 
         assert kept == checkpoint
 
-    def test_names_by_file_match_safe_open(self, checkpoint):
-        for index_file in (INDEX, None):
-            names = safetensors_names_by_file(checkpoint, index_file)
-            for path in checkpoint:
-                with safe_open(path, framework="pt") as f:
-                    assert sorted(names[path]) == sorted(f.keys())  # noqa: SIM118
+    def test_names_match_safe_open(self, checkpoint):
+        for path in checkpoint:
+            with safe_open(path, framework="pt") as f:
+                assert sorted(safetensors_names(path)) == sorted(f.keys())  # noqa: SIM118
 
     def test_no_file_is_mapped(self, checkpoint, monkeypatch):
         def refuse(*args, **kwargs):
             raise AssertionError("a shard was mapped to list its names")
 
         monkeypatch.setattr(direct_read.mmap, "mmap", refuse)
-        for index_file in (INDEX, None):
-            safetensors_names_by_file(checkpoint, index_file)
+        filter_safetensors_files_by_weight_name(checkpoint, _drafter_unused)
 
 
 class TestMappedTensors:
     DTYPES = [torch.float32, torch.bfloat16, torch.float16, torch.int8, torch.uint8]
 
-    @pytest.mark.parametrize("map_min_bytes", [0, 1 << 40])
-    def test_tensors_equal_safe_open(self, tmp_path, map_min_bytes):
+    @pytest.mark.parametrize("preload_max_bytes", [0, 1 << 40])
+    def test_tensors_equal_safe_open(self, tmp_path, monkeypatch, preload_max_bytes):
+        monkeypatch.setattr(direct_read, "_PRELOAD_MAX_BYTES", preload_max_bytes)
         tensors = {
             f"t{i}": torch.randn(7, 3 + i).to(dtype)
             for i, dtype in enumerate(self.DTYPES)
@@ -128,7 +101,7 @@ class TestMappedTensors:
         path = str(tmp_path / "model.safetensors")
         save_file(tensors, path)
 
-        loaded = dict(mapped_safetensors_tensors(path, map_min_bytes=map_min_bytes))
+        loaded = dict(mapped_safetensors_tensors(path))
 
         assert loaded.keys() == tensors.keys()
         for name, tensor in tensors.items():
@@ -140,7 +113,7 @@ class TestMappedTensors:
         path = str(tmp_path / "model.safetensors")
         save_file({"t": expected}, path)
 
-        ((_, tensor),) = mapped_safetensors_tensors(path, map_min_bytes=0)
+        ((_, tensor),) = mapped_safetensors_tensors(path)
         import gc
 
         gc.collect()
@@ -170,6 +143,51 @@ class TestMappedTensors:
         assert loaded.keys() == tensors.keys()
         for name, tensor in tensors.items():
             assert torch.equal(loaded[name], tensor)
+
+    def test_a_small_ple_shard_is_a_view_of_its_file(self, tmp_path):
+        """PLE disk offload keeps each shard's file and offset, so even a small
+        shard has to come through the lazy iterator as a view of the file:
+        a write to the file shows through it."""
+        name = "ple.ple_embedding.ngram_embedding.shard_0.weight"
+        path = str(tmp_path / "model-00003-of-00003.safetensors")
+        save_file({name: torch.zeros(64, 32, dtype=torch.uint8)}, path)
+        header, data_start = direct_read.read_safetensors_header(path)
+
+        ((loaded_name, shard),) = safetensors_weights_iterator(
+            [path], use_tqdm_on_load=False
+        )
+        with open(path, "r+b") as f:
+            f.seek(data_start + header[name]["data_offsets"][0])
+            f.write(b"\x07")
+
+        assert loaded_name == name
+        assert shard[0, 0].item() == 7
+
+    def test_the_mapping_is_not_advised_random(self, tmp_path, monkeypatch):
+        """A table copied through the mapping (no direct I/O, or a GPU
+        destination) needs readahead, so the mapping must not share the
+        descriptor advised against it."""
+        path = str(tmp_path / "model.safetensors")
+        save_file({"t": torch.ones(1 << 12)}, path)
+        advised: set[int] = set()
+        mapped: list[int] = []
+        real_mmap = direct_read.mmap.mmap
+
+        def advise(fd, offset, length, advice):
+            advised.add(fd)
+
+        def record(fileno, *args, **kwargs):
+            mapped.append(fileno)
+            return real_mmap(fileno, *args, **kwargs)
+
+        monkeypatch.setattr(os, "posix_fadvise", advise, raising=False)
+        monkeypatch.setattr(os, "POSIX_FADV_RANDOM", 1, raising=False)
+        monkeypatch.setattr(direct_read.mmap, "mmap", record)
+
+        mapped_safetensors_tensors(path)
+
+        assert advised and mapped
+        assert not advised & set(mapped)
 
 
 def _sequential_read(fd, target, offset):
@@ -252,13 +270,12 @@ class TestEngramDirectRead:
         from vllm.models.deepseek_v41.common import engram
 
         monkeypatch.setattr(direct_read, "READ_SPLIT_BYTES", 1 << 20)
-        monkeypatch.setenv("VLLM_ENGRAM_READ_THREADS", str(parts))
         data = os.urandom((5 << 20) + 4093)
         path = tmp_path / "table.bin"
         path.write_bytes(data)
         destination = torch.zeros(len(data) - offset, dtype=torch.uint8)
 
-        if not engram._read_from_file(destination, str(path), offset):
+        if not engram._read_from_file(destination, str(path), offset, parts):
             pytest.skip("the filesystem takes no direct reads")
 
         assert destination.numpy().tobytes() == data[offset:]
@@ -286,3 +303,30 @@ class TestEngramDirectRead:
             os.close(fd)
 
         assert many == one == data[offset:]
+
+    def test_aligned_buffers_share_one_budget(self, tmp_path, monkeypatch):
+        """Each concurrent aligned read gets a share of the one buffer, not a
+        buffer of its own size."""
+        from vllm.models.deepseek_v41.common import engram
+
+        monkeypatch.setattr(direct_read, "READ_SPLIT_BYTES", 1 << 20)
+        monkeypatch.setattr(engram, "_ENGRAM_ALIGNED_BYTES", 1 << 20)
+        monkeypatch.setattr(engram, "_read_unaligned", lambda *args: False)
+        sizes: list[int] = []
+        real = engram._read_aligned
+
+        def record(fd, target, offset, buffer_bytes):
+            sizes.append(buffer_bytes)
+            return real(fd, target, offset, buffer_bytes)
+
+        monkeypatch.setattr(engram, "_read_aligned", record)
+        data = os.urandom(4 << 20)
+        path = tmp_path / "table.bin"
+        path.write_bytes(data)
+        destination = torch.zeros(len(data), dtype=torch.uint8)
+
+        if not engram._read_from_file(destination, str(path), 0, 4):
+            pytest.skip("the filesystem takes no direct reads")
+
+        assert sizes == [256 << 10] * 4
+        assert destination.numpy().tobytes() == data

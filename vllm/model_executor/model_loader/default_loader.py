@@ -298,7 +298,7 @@ class DefaultModelLoader(BaseModelLoader):
                 )
         if source.is_unused_weight is not None and use_safetensors:
             hf_weights_files = filter_safetensors_files_by_weight_name(
-                hf_weights_files, source.is_unused_weight, index_file
+                hf_weights_files, source.is_unused_weight
             )
         if self.load_config.load_format == "npcache":
             # Currently np_cache only support *.bin checkpoints
@@ -326,7 +326,6 @@ class DefaultModelLoader(BaseModelLoader):
                     load_engram_on_cpu=bool(
                         engram_config and engram_config.cpu_offload
                     ),
-                    index_file=index_file,
                 )
             else:
                 if extra_config.get("enable_multithread_load"):
