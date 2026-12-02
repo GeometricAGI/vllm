@@ -19,6 +19,7 @@ from vllm.renderers.chat_utils import BaseMultiModalItemTracker
 from vllm.renderers.deepseek_v4 import DeepseekV4Renderer
 from vllm.renderers.params import ChatParams
 from vllm.renderers.registry import RENDERER_REGISTRY
+from vllm.tokenizers import deepseek_v41_encoding
 from vllm.tokenizers.deepseek_v41 import (
     _compile_added_tokens_pattern,
     get_deepseek_v41_tokenizer,
@@ -103,6 +104,94 @@ def test_drop_thinking_keeps_current_turn_across_tool_results():
     next_turn = render(messages + [{"role": "user", "content": "q3"}])
     assert "r2" not in next_turn
     assert next_turn.endswith("q3<｜Assistant｜><think>")
+
+
+LAST_USER_CASES = {
+    "tool_results_after_last_user": [
+        {"role": "system", "content": "s"},
+        {"role": "user", "content": "q1"},
+        {"role": "assistant", "content": "a1", "reasoning": "r1"},
+        {"role": "user", "content": [{"type": "text", "text": "q2"}]},
+        {
+            "role": "assistant",
+            "reasoning": "r2",
+            "tool_calls": [tool_call("c1"), tool_call("c2")],
+        },
+        {"role": "tool", "tool_call_id": "c2", "content": "v2"},
+        {"role": "tool", "tool_call_id": "c1", "content": "v1"},
+        {"role": "assistant", "reasoning": "r3", "tool_calls": [tool_call("c3")]},
+        {"role": "tool", "tool_call_id": "c3", "content": "v3"},
+    ],
+    "mid_system_and_developer": [
+        {"role": "user", "content": "q1"},
+        {"role": "assistant", "content": "a1", "reasoning": "r1"},
+        {"role": "developer", "content": "d"},
+        {"role": "assistant", "content": "a2", "reasoning": "r2"},
+        {"role": "system", "content": "mid"},
+        {"role": "assistant", "content": "a3", "reasoning": "r3"},
+    ],
+    "no_user": [{"role": "assistant", "content": "a", "reasoning": "r"}],
+}
+TOOLS = [{"type": "function", "function": {"name": "c", "parameters": {}}}]
+
+
+@pytest.mark.parametrize("messages", LAST_USER_CASES.values(), ids=LAST_USER_CASES)
+@pytest.mark.parametrize("thinking", [False, True])
+@pytest.mark.parametrize("drop_thinking", [False, True])
+@pytest.mark.parametrize("tools", [None, TOOLS], ids=["no_tools", "tools"])
+def test_last_user_index_computed_once_matches_per_message_scan(
+    monkeypatch, messages, thinking, drop_thinking, tools
+):
+    kwargs = dict(thinking=thinking, drop_thinking=drop_thinking, tools=tools)
+    prompt = render(messages, **kwargs)
+
+    render_message = deepseek_v41_encoding.render_message
+
+    def rescan(*args, last_user_idx=None, **kw):
+        return render_message(*args, **kw)
+
+    monkeypatch.setattr(deepseek_v41_encoding, "render_message", rescan)
+    assert render(messages, **kwargs) == prompt
+
+
+def test_last_user_index_is_not_scanned_per_message(monkeypatch):
+    # A scan per message makes rendering quadratic in the conversation length.
+    find = deepseek_v41_encoding.find_last_user_index
+    calls = []
+
+    def counting_find(msgs):
+        calls.append(len(msgs))
+        return find(msgs)
+
+    monkeypatch.setattr(deepseek_v41_encoding, "find_last_user_index", counting_find)
+
+    def scans(rounds):
+        messages: list[dict] = [{"role": "user", "content": "q"}]
+        for i in range(rounds):
+            messages += [
+                {
+                    "role": "assistant",
+                    "reasoning": "r",
+                    "tool_calls": [tool_call(f"{i}")],
+                },
+                {"role": "tool", "tool_call_id": f"{i}", "content": "v"},
+            ]
+        calls.clear()
+        render(messages)
+        return len(calls)
+
+    assert scans(10) == scans(100)
+
+
+def test_tool_results_after_content_blocks_leave_caller_messages_unchanged():
+    messages = [
+        {"role": "user", "content_blocks": [{"type": "text", "text": "q"}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "v1"},
+        {"role": "tool", "tool_call_id": "c2", "content": "v2"},
+    ]
+    original = copy.deepcopy(messages)
+    render(messages)
+    assert messages == original
 
 
 @pytest.mark.parametrize(
