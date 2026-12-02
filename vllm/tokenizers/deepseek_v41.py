@@ -36,7 +36,10 @@ def _normalize_messages(
         content = original_message.get("content")
         if isinstance(content, Iterator):
             original_message["content"] = list(content)
-        result.append(dict(copy.deepcopy(original_message)))
+        # Only top-level keys change here. Nested values stay shared with the
+        # caller until merge_tool_messages deep-copies each message; without
+        # that copy it would extend the caller's content_blocks lists.
+        result.append(dict(original_message))
     image_idx = 0
     for message in result:
         image_indices = message["_image_indices"] = []
