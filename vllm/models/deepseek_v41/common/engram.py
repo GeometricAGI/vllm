@@ -27,12 +27,14 @@ import time
 import weakref
 from collections.abc import Callable
 from contextlib import ExitStack
+from functools import partial
 from typing import BinaryIO
 
 import numpy as np
 import torch
 from torch import nn
 
+from vllm import envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed import (
@@ -54,6 +56,10 @@ from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivati
 from vllm.model_executor.layers.linear import ColumnParallelLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
+from vllm.model_executor.model_loader.direct_read import (
+    read_concurrently,
+    read_ranges,
+)
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.models.deepseek_v41.common.engram_store import (
     NodeSharedEngramStorage,
@@ -570,13 +576,19 @@ def _read_unaligned(fd: int, target: memoryview, offset: int) -> bool:
     return True
 
 
-def _read_aligned(fd: int, target: memoryview, offset: int) -> bool:
-    """Read whole blocks into a page-aligned buffer and copy out of it, for a
-    filesystem whose direct reads must be block-aligned."""
+def _read_aligned(
+    fd: int,
+    target: memoryview,
+    offset: int,
+    buffer_bytes: int = _ENGRAM_ALIGNED_BYTES,
+) -> bool:
+    """Read whole blocks into a page-aligned buffer of ``buffer_bytes`` and
+    copy out of it, for a filesystem whose direct reads must be
+    block-aligned."""
     done = 0
     try:
         with (
-            mmap.mmap(-1, _ENGRAM_ALIGNED_BYTES) as buffer,
+            mmap.mmap(-1, buffer_bytes) as buffer,
             memoryview(buffer) as blocks,
         ):
             while done < len(target):
@@ -593,10 +605,13 @@ def _read_aligned(fd: int, target: memoryview, offset: int) -> bool:
     return True
 
 
-def _read_from_file(destination: torch.Tensor, path: str, offset: int) -> bool:
+def _read_from_file(
+    destination: torch.Tensor, path: str, offset: int, parts: int
+) -> bool:
     """Fill ``destination`` with the file's bytes from ``offset``, past the
-    page cache. False, with ``destination`` in an unknown state, where the
-    filesystem has no direct I/O."""
+    page cache, in up to ``parts`` concurrent ranges. False, with
+    ``destination`` in an unknown state, where the filesystem has no direct
+    I/O."""
     if sys.platform != "linux":
         return False
     nbytes = destination.numel() * destination.element_size()
@@ -608,7 +623,15 @@ def _read_from_file(destination: torch.Tensor, path: str, offset: int) -> bool:
         target = memoryview(
             (ctypes.c_char * nbytes).from_address(destination.data_ptr())
         ).cast("B")
-        return _read_unaligned(fd, target, offset) or _read_aligned(fd, target, offset)
+        # The concurrent ranges' aligned buffers share one buffer's budget.
+        blocks = _ENGRAM_ALIGNED_BYTES // _ENGRAM_BLOCK_BYTES
+        per_range = max(1, blocks // len(read_ranges(nbytes, parts)))
+        read_aligned = partial(
+            _read_aligned, buffer_bytes=per_range * _ENGRAM_BLOCK_BYTES
+        )
+        return read_concurrently(
+            fd, target, offset, _read_unaligned, parts
+        ) or read_concurrently(fd, target, offset, read_aligned, parts)
     finally:
         os.close(fd)
 
@@ -641,14 +664,18 @@ def _engram_head_shard_weight_loader(
         backing = _backing_file(shard.data_ptr())
         if backing is not None:
             started = time.perf_counter()
-            if _read_from_file(destination, *backing):
+            # Concurrent ranges: one stream of direct reads leaves most of a
+            # network filesystem's throughput unused.
+            parts = max(1, envs.VLLM_ENGRAM_READ_THREADS)
+            if _read_from_file(destination, *backing, parts):
                 seconds = time.perf_counter() - started
                 logger.info(
                     "Read an engram table of %.2f GiB from its file in %.1f s "
-                    "(%.0f MiB/s)",
+                    "(%.0f MiB/s, %d concurrent reads)",
                     nbytes / 2**30,
                     seconds,
                     nbytes / 2**20 / max(seconds, 1e-9),
+                    len(read_ranges(nbytes, parts)),
                 )
                 return
             logger.warning(
