@@ -46,6 +46,11 @@ from vllm.model_executor.layers.quantization import (
     QuantizationConfig,
     get_quantization_config,
 )
+from vllm.model_executor.model_loader.direct_read import (
+    mapped_safetensors_tensors,
+    safetensors_names,
+    safetensors_names_by_file,
+)
 from vllm.model_executor.model_loader.ep_weight_filter import (
     should_skip_weight,
 )
@@ -844,6 +849,7 @@ def filter_mm_encoder_only_safetensors_files(
 def filter_safetensors_files_by_weight_name(
     hf_weights_files: list[str],
     is_unused_weight: Callable[[str], bool],
+    index_file: str | None = SAFE_WEIGHTS_INDEX_NAME,
 ) -> list[str]:
     """Drop safetensors shards in which `is_unused_weight` accepts every tensor.
 
@@ -851,10 +857,15 @@ def filter_safetensors_files_by_weight_name(
     eager, prefetch) cannot skip single tensors, so dropping shards is their
     only way to avoid reading weights the model does not load.
 
+    The names come from the checkpoint's index, or from each shard's header,
+    never from a mapping of the shard: on a filesystem with a large readahead
+    window mapping a shard to list its names reads most of it.
+
     Args:
         hf_weights_files: Safetensors shard paths.
         is_unused_weight: Returns True for checkpoint weight names the model does
             not load.
+        index_file: The index beside the shards that lists their names, if any.
 
     Returns:
         The shards holding at least one wanted tensor, or `hf_weights_files`
@@ -862,10 +873,10 @@ def filter_safetensors_files_by_weight_name(
 
     """
     kept: list[str] = []
+    names = safetensors_names_by_file(hf_weights_files, index_file)
     for st_file in hf_weights_files:
-        with safe_open(st_file, framework="pt") as f:
-            if not all(is_unused_weight(name) for name in f.keys()):  # noqa: SIM118
-                kept.append(st_file)
+        if not all(is_unused_weight(name) for name in names[st_file]):
+            kept.append(st_file)
     if not kept:
         return hf_weights_files
     if len(kept) < len(hf_weights_files):
@@ -1266,6 +1277,13 @@ def safetensors_weights_iterator(
                 )
             yield from unflattened_state_dict.items()
         else:
+            names = safetensors_names(st_file)
+            if names and all(_ENGRAM_WEIGHT_RE.search(name) for name in names):
+                # Mapped untouched: the Engram loader reads a table past the
+                # page cache, and safe_open's header read would first pull up
+                # to a readahead window of it in.
+                yield from mapped_safetensors_tensors(st_file)
+                continue
             with safe_open(st_file, framework="pt") as f:
                 for name in _safetensors_keys_in_read_order(f):
                     if should_skip_weight(name, local_expert_ids):
@@ -1429,6 +1447,7 @@ def instanttensor_weights_iterator(
     local_expert_ids: set[int] | None = None,
     *,
     load_engram_on_cpu: bool = False,
+    index_file: str | None = SAFE_WEIGHTS_INDEX_NAME,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
     """Load with InstantTensor, optionally mapping Engram tables on CPU."""
     try:
@@ -1450,15 +1469,21 @@ def instanttensor_weights_iterator(
         process_group = world_group.device_group if world_group.world_size > 1 else None
 
     gpu_weight_names: list[str] = []
+    gpu_files: list[str] = []
     cpu_weights: dict[str, list[str]] = {}
-    for path in hf_weights_files:
-        with safe_open(path, framework="pt") as metadata:
-            for name in metadata.keys():  # noqa: SIM118
-                # Engram tables can exceed device memory before TP sharding.
-                if load_engram_on_cpu and _ENGRAM_WEIGHT_RE.search(name) is not None:
-                    cpu_weights.setdefault(path, []).append(name)
-                else:
-                    gpu_weight_names.append(name)
+    # From the index or the headers: mapping a shard to list its names reads
+    # most of it on a filesystem with a large readahead window.
+    for path, names in safetensors_names_by_file(hf_weights_files, index_file).items():
+        has_gpu_weights = False
+        for name in names:
+            # Engram tables can exceed device memory before TP sharding.
+            if load_engram_on_cpu and _ENGRAM_WEIGHT_RE.search(name) is not None:
+                cpu_weights.setdefault(path, []).append(name)
+            else:
+                gpu_weight_names.append(name)
+                has_gpu_weights = True
+        if has_gpu_weights:
+            gpu_files.append(path)
 
     # Every rank must make the same decision about collective loading.
     empty_expert_ids: set[int] = set()
@@ -1478,7 +1503,7 @@ def instanttensor_weights_iterator(
         # copy=True keeps tensors valid after InstantTensor reuses its buffer.
         with (
             instanttensor.safe_open(
-                hf_weights_files,
+                gpu_files,
                 framework="pt",
                 device=current_platform.current_device(),
                 process_group=process_group,
@@ -1503,9 +1528,8 @@ def instanttensor_weights_iterator(
                 yield name, tensor
 
     for path, names in cpu_weights.items():
-        with safe_open(path, framework="pt", device="cpu") as f:
-            for name in names:
-                yield name, f.get_tensor(name)
+        # Mapped untouched, for the Engram loader to read past the page cache.
+        yield from mapped_safetensors_tensors(path, names)
 
 
 def pt_weights_iterator(

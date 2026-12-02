@@ -287,6 +287,7 @@ if TYPE_CHECKING:
     VLLM_ENABLE_RESPONSES_API_STORE: bool = False
     VLLM_ENABLE_COHERE_API: bool = False
     VLLM_PREFIX_TOKEN_CACHE_MB: int = 0
+    VLLM_ENGRAM_READ_THREADS: int = 8
     VLLM_PREFIX_TOKEN_CACHE_TTL_S: int = 1800
     VLLM_PREFIX_TOKEN_STORE: str | None = None
     VLLM_HAS_FLASHINFER_CUBIN: bool = False
@@ -2089,6 +2090,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_PREFIX_TOKEN_CACHE_MB": lambda: int(
         os.getenv("VLLM_PREFIX_TOKEN_CACHE_MB", "0")
     ),
+    # Concurrent direct reads of one DeepSeek-V4.1 Engram table from its file
+    # when it is not in memory. One stream leaves most of a network
+    # filesystem's throughput unused; 1 reads it in one stream.
+    "VLLM_ENGRAM_READ_THREADS": lambda: int(os.getenv("VLLM_ENGRAM_READ_THREADS", "8")),
     # Seconds a prompt's token ids stay in that cache unused. Default 30 min.
     # 0 or less keeps them until the memory budget needs the room.
     "VLLM_PREFIX_TOKEN_CACHE_TTL_S": lambda: int(
@@ -2543,6 +2548,7 @@ def compile_factors() -> dict[str, object]:
         "VLLM_ENABLE_STARTUP_PLAN",
         # Frontend tokenization cache; does not affect compiled graphs.
         "VLLM_PREFIX_TOKEN_CACHE_MB",
+        "VLLM_ENGRAM_READ_THREADS",
         "VLLM_PREFIX_TOKEN_CACHE_TTL_S",
         "VLLM_PREFIX_TOKEN_STORE",
         # Location-only derived paths: where a cache/config directory lives
