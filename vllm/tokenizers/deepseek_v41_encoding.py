@@ -338,6 +338,10 @@ def render_message(
 ) -> str:
     """
     Render a single message at the given index into its V4.1 encoded string form.
+
+    `last_user_idx`, if given, must be `find_last_user_index(messages)` for this
+    same `messages` list (after any thinking messages are dropped). It is not
+    checked; passing it saves a scan per message.
     """
     assert 0 <= index < len(messages)
     assert thinking_mode in ["chat", "thinking"], (

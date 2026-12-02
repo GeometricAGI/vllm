@@ -150,12 +150,6 @@ def test_last_user_index_computed_once_matches_per_message_scan(
 
 def test_last_user_index_is_not_scanned_per_message(monkeypatch):
     # A scan per message makes rendering quadratic in the conversation length.
-    messages: list[dict] = [{"role": "user", "content": "q"}]
-    for i in range(50):
-        messages += [
-            {"role": "assistant", "reasoning": "r", "tool_calls": [tool_call(f"{i}")]},
-            {"role": "tool", "tool_call_id": f"{i}", "content": "v"},
-        ]
     find = deepseek_v41_encoding.find_last_user_index
     calls = []
 
@@ -164,8 +158,34 @@ def test_last_user_index_is_not_scanned_per_message(monkeypatch):
         return find(msgs)
 
     monkeypatch.setattr(deepseek_v41_encoding, "find_last_user_index", counting_find)
+
+    def scans(rounds):
+        messages: list[dict] = [{"role": "user", "content": "q"}]
+        for i in range(rounds):
+            messages += [
+                {
+                    "role": "assistant",
+                    "reasoning": "r",
+                    "tool_calls": [tool_call(f"{i}")],
+                },
+                {"role": "tool", "tool_call_id": f"{i}", "content": "v"},
+            ]
+        calls.clear()
+        render(messages)
+        return len(calls)
+
+    assert scans(10) == scans(100)
+
+
+def test_tool_results_after_content_blocks_leave_caller_messages_unchanged():
+    messages = [
+        {"role": "user", "content_blocks": [{"type": "text", "text": "q"}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "v1"},
+        {"role": "tool", "tool_call_id": "c2", "content": "v2"},
+    ]
+    original = copy.deepcopy(messages)
     render(messages)
-    assert len(calls) <= 3
+    assert messages == original
 
 
 @pytest.mark.parametrize("role", ["user", "tool"])
