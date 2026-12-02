@@ -663,6 +663,202 @@ def _kernel_block_sizes(
     return [16, 32, 64, 128, 256, 512, 1024]
 
 
+class Fp8KVSplitPrefillWrapper:
+    """Single-GPU prefill attention for an fp8 KV cache, run in two passes.
+
+    The regular path reads every key of a prefill step, including the step's
+    own new tokens, from the paged fp8 cache. FlashInfer's fa2 prefill with
+    fp8 keys and values runs well below its bf16 rate, so this wrapper splits
+    the work the way ``BatchDCPPrefillWrapper`` does for decode context
+    parallelism:
+
+    * the step's new tokens attend to their own bf16 ``key``/``value``
+      (ragged, causal), written straight into the output;
+    * the earlier chunks of each request are read from the paged fp8 cache
+      (non-causal, context length = seq_len - new tokens);
+    * the two partial results are merged by log-sum-exp.
+
+    The context pass covers only the requests from the first to the last one
+    that has earlier context. A request in that range with no context gets
+    one page with zero valid entries, so its context LSE is -inf and the merge
+    keeps its new-token result. When no request has context, the context pass
+    and the merge are skipped.
+
+    New tokens see their keys and values unquantized here, while the regular
+    path sees them after the fp8 round trip, so the split is closer to an
+    all-bf16 computation, not bit-identical to the regular path.
+    """
+
+    def __init__(
+        self,
+        kv_layout: str,
+        workspace_buffer: torch.Tensor,
+        ctx_kv_indptr: CpuGpuBuffer,
+        ctx_kv_indices: torch.Tensor,
+    ):
+        self._new_tokens = BatchPrefillWithRaggedKVCacheWrapper(workspace_buffer)
+        self._context = BatchPrefillWithPagedKVCacheWrapper(workspace_buffer, kv_layout)
+        # Persistent buffers owned by the metadata builder.
+        self._ctx_kv_indptr = ctx_kv_indptr
+        self._ctx_kv_indices = ctx_kv_indices
+        # Token range [start, end) of the prefill query covered by the
+        # context pass; empty when no prefill request has earlier context.
+        self.ctx_token_start = 0
+        self.ctx_token_end = 0
+
+    @property
+    def has_context(self) -> bool:
+        return self.ctx_token_end > self.ctx_token_start
+
+    def plan(
+        self,
+        qo_indptr_cpu: torch.Tensor,
+        kv_lens_cpu: torch.Tensor,
+        block_tables: torch.Tensor,
+        page_size: int,
+        num_qo_heads: int,
+        num_kv_heads: int,
+        head_dim: int,
+        sm_scale: float,
+        window_left: int,
+        logits_soft_cap: float | None,
+        q_data_type: torch.dtype,
+        kv_cache_dtype: torch.dtype,
+        o_data_type: torch.dtype,
+        prefill_fixed_split_size: int,
+        disable_split_kv: bool,
+    ):
+        """Plan both passes.
+
+        ``qo_indptr_cpu`` holds the prefill requests' query offsets rebased to
+        0, ``kv_lens_cpu`` their total sequence lengths (earlier context plus
+        this step's new tokens) and ``block_tables`` their GPU block table
+        rows. The other arguments are those of the FlashInfer wrappers.
+        """
+        # plan() copies the offsets to the GPU with non_blocking=True; stage
+        # them in pinned memory so the copy stays async.
+        qo_indptr_plan = qo_indptr_cpu.pin_memory() if PIN_MEMORY else qo_indptr_cpu
+        self._new_tokens.plan(
+            qo_indptr=qo_indptr_plan,
+            kv_indptr=qo_indptr_plan,
+            num_qo_heads=num_qo_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim_qk=head_dim,
+            head_dim_vo=head_dim,
+            causal=True,
+            sm_scale=sm_scale,
+            window_left=window_left,
+            logits_soft_cap=logits_soft_cap,
+            q_data_type=q_data_type,
+            kv_data_type=q_data_type,
+            o_data_type=o_data_type,
+        )
+
+        qo_indptr_np = qo_indptr_cpu.numpy()
+        # Clamped: dummy (profiling/warm-up) batches may report fewer KV
+        # entries than new tokens; real batches never do.
+        ctx_lens_np = np.maximum(
+            kv_lens_cpu.numpy() - (qo_indptr_np[1:] - qo_indptr_np[:-1]), 0
+        )
+        with_ctx = np.flatnonzero(ctx_lens_np > 0)
+        if with_ctx.size == 0:
+            self.ctx_token_start = self.ctx_token_end = 0
+            return
+
+        r0, r1 = int(with_ctx[0]), int(with_ctx[-1]) + 1
+        num_ctx_reqs = r1 - r0
+        ctx_lens = ctx_lens_np[r0:r1].astype(np.int32)
+        # One page with no valid entries for requests without context.
+        num_pages = np.maximum(1, (ctx_lens + page_size - 1) // page_size)
+        last_page_len = (ctx_lens - (num_pages - 1) * page_size).astype(np.int32)
+
+        indptr_np = self._ctx_kv_indptr.np
+        indptr_np[0] = 0
+        np.cumsum(num_pages, dtype=np.int32, out=indptr_np[1 : num_ctx_reqs + 1])
+        ctx_kv_indptr_gpu = self._ctx_kv_indptr.copy_to_gpu(num_ctx_reqs + 1)
+        num_ctx_pages = int(indptr_np[num_ctx_reqs])
+        ctx_kv_indices = self._ctx_kv_indices[:num_ctx_pages]
+        ctx_block_tables = block_tables[r0:r1]
+        _copy_page_indices_kernel[(num_ctx_reqs,)](
+            ctx_kv_indices,
+            ctx_block_tables,
+            ctx_block_tables.stride(0),
+            ctx_kv_indptr_gpu,
+            BLOCK_SIZE=1024,
+        )
+
+        ctx_qo_indptr_cpu = qo_indptr_cpu[r0 : r1 + 1] - qo_indptr_cpu[r0]
+        # Fresh copies: plan() copies these to the GPU with non_blocking=True,
+        # so they must not be overwritten by the next step's plan.
+        ctx_kv_indptr_cpu = torch.from_numpy(indptr_np[: num_ctx_reqs + 1].copy())
+        ctx_last_page_len_cpu = torch.from_numpy(last_page_len)
+        ctx_lens_cpu = torch.from_numpy(ctx_lens)
+        if PIN_MEMORY:
+            ctx_qo_indptr_cpu = ctx_qo_indptr_cpu.pin_memory()
+            ctx_kv_indptr_cpu = ctx_kv_indptr_cpu.pin_memory()
+            ctx_last_page_len_cpu = ctx_last_page_len_cpu.pin_memory()
+            ctx_lens_cpu = ctx_lens_cpu.pin_memory()
+        self._context.plan(
+            qo_indptr=ctx_qo_indptr_cpu,
+            paged_kv_indptr=ctx_kv_indptr_cpu,
+            paged_kv_indices=ctx_kv_indices,
+            paged_kv_last_page_len=ctx_last_page_len_cpu,
+            seq_lens=ctx_lens_cpu,
+            num_qo_heads=num_qo_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim_qk=head_dim,
+            page_size=page_size,
+            causal=False,
+            sm_scale=sm_scale,
+            window_left=window_left,
+            logits_soft_cap=logits_soft_cap,
+            q_data_type=q_data_type,
+            kv_data_type=kv_cache_dtype,
+            o_data_type=o_data_type,
+            fixed_split_size=prefill_fixed_split_size,
+            disable_split_kv=disable_split_kv,
+        )
+        self.ctx_token_start = int(qo_indptr_np[r0])
+        self.ctx_token_end = int(qo_indptr_np[r1])
+
+    def run(
+        self,
+        layer: torch.nn.Module,
+        prefill_query: torch.Tensor,
+        kv_cache_tuple: tuple[torch.Tensor, torch.Tensor],
+        key: torch.Tensor,
+        value: torch.Tensor,
+        out: torch.Tensor,
+    ) -> torch.Tensor:
+        if not self.has_context:
+            self._new_tokens.run(prefill_query, key, value, out=out)
+            return out
+
+        _, lse_query = self._new_tokens.run(
+            prefill_query, key, value, out=out, return_lse=True
+        )
+        t0, t1 = self.ctx_token_start, self.ctx_token_end
+        output_context, lse_context = self._context.run(
+            prefill_query[t0:t1],
+            kv_cache_tuple,
+            k_scale=layer._k_scale_float,
+            v_scale=layer._v_scale_float,
+            return_lse=True,
+        )
+        # FlashInfer returns [tokens, heads] base-2 LSEs; the merge takes
+        # [heads, tokens] natural-log LSEs. Each output element is read and
+        # written by the same thread, so the merge can update `out` in place.
+        out_ctx_range = out[t0:t1]
+        merge_attn_states(
+            out_ctx_range,
+            output_context,
+            log2_lse_to_ln(lse_context.transpose(0, 1).contiguous()),
+            out_ctx_range,
+            log2_lse_to_ln(lse_query[t0:t1].transpose(0, 1).contiguous()),
+        )
+        return out
+
+
 class FlashInferBackend(AttentionBackend):
     supports_kv_cache_update_bypass: bool = True
 
@@ -882,7 +1078,11 @@ class FlashInferBackend(AttentionBackend):
 class FIPrefill:
     """Metadata for the native FlashInfer prefill pathway (non-TRTLLM)."""
 
-    wrapper: BatchPrefillWithPagedKVCacheWrapper | BatchDCPPrefillWrapper
+    wrapper: (
+        BatchPrefillWithPagedKVCacheWrapper
+        | BatchDCPPrefillWrapper
+        | Fp8KVSplitPrefillWrapper
+    )
 
 
 @dataclass(slots=True)
@@ -1038,6 +1238,8 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         self._mm_prefill_wrapper: (
             BatchPrefillWithCausalBidirectionalRangesWrapper | None
         ) = None
+        # Wrapper for the split fp8-KV prefill (VLLM_FLASHINFER_FP8KV_SPLIT_PREFILL)
+        self._fp8kv_split_prefill_wrapper: Fp8KVSplitPrefillWrapper | None = None
         self._decode_wrapper = None  # Wrapper for decode (general shape)
         # plan() fills the wrapper's page-locked buffer and copies it to the
         # GPU asynchronously, so it must not run again before that copy has.
@@ -1277,6 +1479,38 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             raise NotImplementedError(
                 "FlashInfer mm-prefix does not support logits_soft_cap"
             )
+        # Causal prefill over an fp8 KV cache can run as a split: new tokens
+        # against their own bf16 K/V, earlier chunks against the fp8 cache.
+        self.use_fp8kv_split_prefill = False
+        if envs.VLLM_FLASHINFER_FP8KV_SPLIT_PREFILL:
+            unsupported = [
+                reason
+                for reason, applies in (
+                    ("the KV cache is not fp8", not self.cache_dtype.startswith("fp8")),
+                    ("decode context parallelism is on", self.use_dcp),
+                    ("the model has attention sinks", self.has_sinks),
+                    ("a sliding window is set", self.window_left != -1),
+                    (
+                        "the prefill query is quantized",
+                        self.q_data_type_prefill != self.model_config.dtype,
+                    ),
+                )
+                if applies
+            ]
+            if unsupported:
+                logger.warning_once(
+                    "VLLM_FLASHINFER_FP8KV_SPLIT_PREFILL is set but ignored for "
+                    "layers %s: %s.",
+                    layer_names,
+                    "; ".join(unsupported),
+                )
+            else:
+                self.use_fp8kv_split_prefill = True
+                logger.info_once(
+                    "FlashInfer prefill on the fp8 KV cache runs split: new "
+                    "tokens on bf16 K/V (ragged), earlier context on the fp8 "
+                    "cache (paged), merged by log-sum-exp."
+                )
         capability = current_platform.get_device_capability()
         arch = f"sm{capability.major}{capability.minor}" if capability else "unknown"
         decode_backend = (
@@ -1303,6 +1537,17 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         self.paged_kv_last_page_len = CpuGpuBuffer(
             max_num_reqs, dtype=torch.int32, device=self.device, pin_memory=False
         )
+        if self.use_fp8kv_split_prefill:
+            # Page table of the earlier context of the split-prefill requests.
+            self.ctx_kv_indptr = CpuGpuBuffer(
+                max_num_reqs + 1,
+                dtype=torch.int32,
+                device=self.device,
+                pin_memory=False,
+            )
+            self.ctx_kv_indices = torch.zeros(
+                max_num_pages, dtype=torch.int32, device=self.device
+            )
         # Rebased query offsets for TRTLLM prefill. Persistent because a FULL
         # CUDA graph can capture this path (e.g. a draft-model prefill whose
         # uniform query length exceeds reorder_batch_threshold) and keeps the
@@ -1686,6 +1931,16 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             )
         return self._mm_prefill_wrapper
 
+    def _get_fp8kv_split_prefill_wrapper(self) -> Fp8KVSplitPrefillWrapper:
+        if self._fp8kv_split_prefill_wrapper is None:
+            self._fp8kv_split_prefill_wrapper = Fp8KVSplitPrefillWrapper(
+                get_flashinfer_layout_string(self.kv_cache_layout),
+                self._get_workspace_buffer(),
+                self.ctx_kv_indptr,
+                self.ctx_kv_indices,
+            )
+        return self._fp8kv_split_prefill_wrapper
+
     def _get_decode_wrapper(
         self, batch_size: int, use_cudagraph: bool = False, q_len_per_req: int = 1
     ):
@@ -1991,8 +2246,17 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         # Compute paged_kv_indices if necessary
         # paged_kv_indices is only needed for FlashInfer native paths;
         # XQA/trtllm-gen paths use block_tables directly on GPU.
+        # The split fp8-KV prefill builds its own (context-only) page table.
+        # mm-prefix steps keep the regular causal path beside the ranges path.
+        prefill_use_fp8kv_split = (
+            num_prefills > 0
+            and not prefill_use_trtllm
+            and causal
+            and not use_mm_prefix
+            and self.use_fp8kv_split_prefill
+        )
         needs_native_paged_prefill = num_prefills > 0 and (
-            not prefill_use_trtllm or use_mm_prefix
+            (not prefill_use_trtllm and not prefill_use_fp8kv_split) or use_mm_prefix
         )
         needs_native_paged_decode = (
             num_decodes > 0 and not decode_with_flashinfer_trtllm_api
@@ -2104,6 +2368,27 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                     variable_window_bounds=variable_window_bounds,
                     token_causal=token_causal,
                 )
+            elif prefill_use_fp8kv_split:
+                assert seq_lens_cpu is not None
+                split_wrapper = self._get_fp8kv_split_prefill_wrapper()
+                split_wrapper.plan(
+                    qo_indptr_cpu=qo_indptr_prefill_cpu,
+                    kv_lens_cpu=seq_lens_cpu[prefill_start:num_reqs],
+                    block_tables=block_table_tensor[prefill_start:num_reqs],
+                    page_size=self.page_size,
+                    num_qo_heads=self.num_qo_heads,
+                    num_kv_heads=self.num_kv_heads,
+                    head_dim=self.head_dim,
+                    sm_scale=self.sm_scale,
+                    window_left=self.window_left,
+                    logits_soft_cap=self.logits_soft_cap,
+                    q_data_type=self.q_data_type_prefill,
+                    kv_cache_dtype=self.kv_cache_dtype,
+                    o_data_type=self.model_config.dtype,
+                    prefill_fixed_split_size=self.prefill_fixed_split_size,
+                    disable_split_kv=self.disable_split_kv,
+                )
+                attn_metadata.prefill = FIPrefill(wrapper=split_wrapper)
             else:
                 prefill_wrapper = self._get_prefill_wrapper(causal=attn_metadata.causal)
                 # Slicing CPU buffers that are only needed for FI native prefills
@@ -2805,6 +3090,21 @@ class FlashInferImpl(AttentionImpl):
                         key[num_decode_tokens:num_actual_tokens],
                         value[num_decode_tokens:num_actual_tokens],
                         out=output[num_decode_tokens:],
+                    )
+                elif isinstance(prefill_wrapper, Fp8KVSplitPrefillWrapper):
+                    if key is None or value is None:
+                        raise NotImplementedError(
+                            "VLLM_FLASHINFER_FP8KV_SPLIT_PREFILL does not support "
+                            "KV-sharing layers; unset it for this model."
+                        )
+                    assert prefill_query.dtype == key.dtype == value.dtype
+                    prefill_wrapper.run(
+                        layer,
+                        prefill_query,
+                        kv_cache_tuple,
+                        key[num_decode_tokens:num_actual_tokens],
+                        value[num_decode_tokens:num_actual_tokens],
+                        out=output[num_decode_tokens:num_actual_tokens],
                     )
                 else:
                     assert isinstance(
