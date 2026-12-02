@@ -289,6 +289,7 @@ if TYPE_CHECKING:
     VLLM_PREFIX_TOKEN_CACHE_MB: int = 0
     VLLM_PREFIX_TOKEN_CACHE_TTL_S: int = 1800
     VLLM_PREFIX_TOKEN_STORE: str | None = None
+    VLLM_ENGRAM_READ_THREADS: int = 8
     VLLM_HAS_FLASHINFER_CUBIN: bool = False
     VLLM_ROCM_FP8_MFMA_PAGE_ATTN: bool = False
     VLLM_ALLREDUCE_USE_SYMM_MEM: bool = True
@@ -2097,6 +2098,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Set by the launcher for its API servers: the socket of the prefix token
     # cache they share. Not for users to set.
     "VLLM_PREFIX_TOKEN_STORE": lambda: os.getenv("VLLM_PREFIX_TOKEN_STORE"),
+    # Concurrent direct reads of one DeepSeek-V4.1 Engram table from its file
+    # when it is not in memory. One stream leaves most of a network
+    # filesystem's throughput unused; 1 reads it in one stream.
+    "VLLM_ENGRAM_READ_THREADS": lambda: int(os.getenv("VLLM_ENGRAM_READ_THREADS", "8")),
     # If set, use the fp8 mfma in rocm paged attention.
     "VLLM_ROCM_FP8_MFMA_PAGE_ATTN": lambda: bool(
         int(os.getenv("VLLM_ROCM_FP8_MFMA_PAGE_ATTN", "0"))
@@ -2545,6 +2550,8 @@ def compile_factors() -> dict[str, object]:
         "VLLM_PREFIX_TOKEN_CACHE_MB",
         "VLLM_PREFIX_TOKEN_CACHE_TTL_S",
         "VLLM_PREFIX_TOKEN_STORE",
+        # How fast Engram tables load; does not affect compiled graphs.
+        "VLLM_ENGRAM_READ_THREADS",
         # Location-only derived paths: where a cache/config directory lives
         # cannot affect compiled artifacts, and hashing them means relocating
         # HOME or the XDG roots silently invalidates every compile cache

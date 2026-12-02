@@ -46,6 +46,10 @@ from vllm.model_executor.layers.quantization import (
     QuantizationConfig,
     get_quantization_config,
 )
+from vllm.model_executor.model_loader.direct_read import (
+    mapped_safetensors_tensors,
+    safetensors_names,
+)
 from vllm.model_executor.model_loader.ep_weight_filter import (
     should_skip_weight,
 )
@@ -851,6 +855,10 @@ def filter_safetensors_files_by_weight_name(
     eager, prefetch) cannot skip single tensors, so dropping shards is their
     only way to avoid reading weights the model does not load.
 
+    The names come from each shard's header, never from a mapping of the
+    shard: on a filesystem with a large readahead window mapping a shard to
+    list its names reads most of it.
+
     Args:
         hf_weights_files: Safetensors shard paths.
         is_unused_weight: Returns True for checkpoint weight names the model does
@@ -863,9 +871,8 @@ def filter_safetensors_files_by_weight_name(
     """
     kept: list[str] = []
     for st_file in hf_weights_files:
-        with safe_open(st_file, framework="pt") as f:
-            if not all(is_unused_weight(name) for name in f.keys()):  # noqa: SIM118
-                kept.append(st_file)
+        if not all(is_unused_weight(name) for name in safetensors_names(st_file)):
+            kept.append(st_file)
     if not kept:
         return hf_weights_files
     if len(kept) < len(hf_weights_files):
@@ -1266,6 +1273,13 @@ def safetensors_weights_iterator(
                 )
             yield from unflattened_state_dict.items()
         else:
+            names = safetensors_names(st_file)
+            if names and all(_ENGRAM_WEIGHT_RE.search(name) for name in names):
+                # Mapped untouched: the Engram loader reads a table past the
+                # page cache, and safe_open's header read would first pull up
+                # to a readahead window of it in.
+                yield from mapped_safetensors_tensors(st_file)
+                continue
             with safe_open(st_file, framework="pt") as f:
                 for name in _safetensors_keys_in_read_order(f):
                     if should_skip_weight(name, local_expert_ids):
@@ -1450,15 +1464,21 @@ def instanttensor_weights_iterator(
         process_group = world_group.device_group if world_group.world_size > 1 else None
 
     gpu_weight_names: list[str] = []
+    gpu_files: list[str] = []
     cpu_weights: dict[str, list[str]] = {}
+    # From the headers: mapping a shard to list its names reads most of it on
+    # a filesystem with a large readahead window.
     for path in hf_weights_files:
-        with safe_open(path, framework="pt") as metadata:
-            for name in metadata.keys():  # noqa: SIM118
-                # Engram tables can exceed device memory before TP sharding.
-                if load_engram_on_cpu and _ENGRAM_WEIGHT_RE.search(name) is not None:
-                    cpu_weights.setdefault(path, []).append(name)
-                else:
-                    gpu_weight_names.append(name)
+        has_gpu_weights = False
+        for name in safetensors_names(path):
+            # Engram tables can exceed device memory before TP sharding.
+            if load_engram_on_cpu and _ENGRAM_WEIGHT_RE.search(name) is not None:
+                cpu_weights.setdefault(path, []).append(name)
+            else:
+                gpu_weight_names.append(name)
+                has_gpu_weights = True
+        if has_gpu_weights:
+            gpu_files.append(path)
 
     # Every rank must make the same decision about collective loading.
     empty_expert_ids: set[int] = set()
@@ -1478,7 +1498,7 @@ def instanttensor_weights_iterator(
         # copy=True keeps tensors valid after InstantTensor reuses its buffer.
         with (
             instanttensor.safe_open(
-                hf_weights_files,
+                gpu_files,
                 framework="pt",
                 device=current_platform.current_device(),
                 process_group=process_group,
@@ -1503,9 +1523,8 @@ def instanttensor_weights_iterator(
                 yield name, tensor
 
     for path, names in cpu_weights.items():
-        with safe_open(path, framework="pt", device="cpu") as f:
-            for name in names:
-                yield name, f.get_tensor(name)
+        # Mapped untouched, for the Engram loader to read past the page cache.
+        yield from mapped_safetensors_tensors(path, names)
 
 
 def pt_weights_iterator(
