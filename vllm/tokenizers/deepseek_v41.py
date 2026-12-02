@@ -36,7 +36,8 @@ def _normalize_messages(
         content = original_message.get("content")
         if isinstance(content, Iterator):
             original_message["content"] = list(content)
-        result.append(dict(copy.deepcopy(original_message)))
+        # Only top-level keys change here; encode_messages deep-copies the rest.
+        result.append(dict(original_message))
     image_idx = 0
     for message in result:
         image_indices = message["_image_indices"] = []
