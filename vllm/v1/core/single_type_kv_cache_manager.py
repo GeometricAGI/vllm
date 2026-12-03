@@ -802,7 +802,11 @@ class SingleTypeKVCacheManager(ABC):
         req_blocks = self.req_to_blocks.pop(request_id, [])
         self.num_cached_block.pop(request_id, None)
         self._partial_hit_reqs.pop(request_id, None)
-        self._hit_tail_sources.pop(request_id, None)
+        hit_tail = self._hit_tail_sources.pop(request_id, None)
+        if hit_tail is not None:
+            # Leaving before it cached a longer tail: it no longer counts as
+            # a request that resumed from this one.
+            self.block_pool.release_partial_hit(*hit_tail)
         return trim_null_head(req_blocks)
 
     def free(self, request_id: str) -> None:
