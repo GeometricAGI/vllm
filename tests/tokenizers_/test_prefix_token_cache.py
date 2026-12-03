@@ -431,6 +431,19 @@ def test_the_boundary_pattern_prefers_the_longer_of_two_words():
     ]
 
 
+def test_the_boundary_pattern_takes_a_word_longer_than_the_recursion_limit():
+    import sys
+
+    import regex as re
+
+    long_word = b"<" + b"x" * (2 * sys.getrecursionlimit()) + b">"
+    pattern = re.compile(prefix_token_cache._any_of([long_word, b"<y>"]))
+    assert [m[0] for m in pattern.finditer(b"a<y>" + long_word + b"<x>")] == [
+        b"<y>",
+        long_word,
+    ]
+
+
 def test_boundary_tokens_leave_out_the_unsafe_added_tokens():
     tokenizer = _tokenizer(
         AddedToken("<u>", normalized=False),
