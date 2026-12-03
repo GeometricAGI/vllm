@@ -670,6 +670,25 @@ def _any_of(words: Iterable[bytes]) -> bytes:
     return b"".join(pieces)
 
 
+def _compile_any_of(words: Iterable[bytes]) -> "re.Pattern[bytes]":
+    """`_any_of(words)` compiled, or the flat alternation where it cannot be.
+
+    The factored pattern nests one group per place the words branch along a
+    shared prefix, and the regex parser recurses per group: about 300 levels
+    raise RecursionError. No real tokenizer comes near that, but the flat
+    pattern has no such limit, so it is the fallback.
+    """
+    words = list(words)
+    try:
+        return re.compile(_any_of(words))
+    except (RecursionError, re.error):
+        logger.warning(
+            "Prefix token cache: the boundaries nest too deeply to factor; "
+            "searching for them will be slower"
+        )
+        return re.compile(b"|".join(map(re.escape, words)))
+
+
 class PrefixTokenCache:
     """Tokenizes a prompt after the longest prefix `store` holds ids for.
 
@@ -695,7 +714,7 @@ class PrefixTokenCache:
             self._ids_of[content.encode()] = tid
         # One pass for any number of boundaries; unsafe_reason rules out two
         # that could match at one place, so the order does not matter.
-        self._pattern = re.compile(_any_of(self._ids_of))
+        self._pattern = _compile_any_of(self._ids_of)
         self._boundary_ids = np.array(
             sorted(set(self._ids_of.values())), dtype=np.uint32
         )
