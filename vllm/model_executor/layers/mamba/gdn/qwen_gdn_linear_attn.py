@@ -6,6 +6,7 @@ import functools
 import itertools
 import os
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Literal
 
 import torch
@@ -109,6 +110,8 @@ from vllm.v1.attention.backends.gdn_attn import (
     FLASHINFER_GDN_CHECKPOINT_ALIGNMENT,
     GDNAttentionMetadata,
 )
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 from vllm.v1.worker.workspace import current_workspace_manager
 
 # Optional ROCm AITER Triton kernels for the GDN decode path.
@@ -984,6 +987,16 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 "GDN deferred state commit: the MTP decode stores the state once "
                 "per step and replays accepted drafts"
             )
+        # Deferred commit touches only slot[0] and slot[1] of a request's state
+        # row, so the compact layout allocates just those two blocks.
+        self.gdn_compact_state = (
+            self.gdn_deferred_commit and envs.VLLM_GDN_DEFERRED_COMPACT_STATE
+        )
+        if self.gdn_compact_state:
+            logger.info_once(
+                "GDN compact state: 2 state blocks per request instead of %d",
+                self.num_spec + 1,
+            )
 
         compilation_config = get_current_vllm_config().compilation_config
         if prefix in compilation_config.static_forward_context:
@@ -1058,6 +1071,23 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
 
     def get_cache_checkpoint_alignment(self) -> int | None:
         return self._checkpoint_alignment
+
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig | None:
+        layer_config = super().get_kv_cache_config(vllm_config)
+        if layer_config is None or not getattr(self, "gdn_compact_state", False):
+            return layer_config
+        # slot[0] plus slot[1]; the GDN metadata builder points the other
+        # verify positions at the null block.
+        manager_config = layer_config.manager_config
+        assert isinstance(manager_config.params, MambaManager.Params)
+        return replace(
+            layer_config,
+            manager_config=manager_config.replace_params(
+                num_speculative_blocks=min(
+                    manager_config.params.num_speculative_blocks, 1
+                )
+            ),
+        )
 
     @functools.cached_property
     def _exports_checkpoints(self) -> bool:
@@ -2248,6 +2278,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 spec_state_indices_tensor[:num_spec],  # type: ignore[index]
                 num_accepted_tokens[:num_spec],  # type: ignore[index]
                 ssm_state,
+                in_place=self.gdn_compact_state,
             )
         if spec_sequence_masks is not None:
             core_attn_out_spec, last_recurrent_state = (
@@ -2266,7 +2297,11 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                         + 1  # type: ignore[attr-defined]
                     ],
                     ssm_state_indices=spec_state_indices_tensor,
-                    num_accepted_tokens=num_accepted_tokens,
+                    # Compact: the accepted state was materialized into slot[0],
+                    # which the kernel reads when given no accepted counts.
+                    num_accepted_tokens=(
+                        None if self.gdn_compact_state else num_accepted_tokens
+                    ),
                     use_qk_l2norm_in_kernel=True,
                     beta_scale=self.beta_scale,
                 )

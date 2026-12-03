@@ -9,8 +9,9 @@ from typing import Literal
 import torch
 
 from vllm._aiter_ops import rocm_aiter_ops
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.model_executor.layers.mamba.abstract import (
+    MambaBase,
     get_kv_cache_checkpoint_alignment,
     get_mamba_num_speculative_blocks,
 )
@@ -265,6 +266,19 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         else:
             self.num_spec = 0
         self.use_spec_decode: bool = self.num_spec > 0
+        # State blocks a request's row holds: one per verify position, unless the
+        # layer keeps fewer (GDN deferred commit's compact layout keeps two).
+        self.num_spec_state_blocks: int = self.num_spec + 1
+        # ReplaySSM keeps no per-position blocks and reads its rows as is.
+        if not vllm_config.cache_config.use_replayssm and any(
+            getattr(layer, "gdn_compact_state", False)
+            for layer in get_layers_from_vllm_config(
+                vllm_config,
+                MambaBase,  # type: ignore[type-abstract]
+                layer_names,
+            ).values()
+        ):
+            self.num_spec_state_blocks = min(self.num_spec_state_blocks, 2)
         self._init_reorder_batch_threshold(1, self.use_spec_decode)
 
         self.use_full_cuda_graph: bool = (
@@ -422,6 +436,19 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             ),
         )
 
+    def _spec_state_indices(self, rows: torch.Tensor) -> torch.Tensor:
+        """A spec decode's state indices, one per verify position.
+
+        Positions past the blocks a row holds point at the null block, which
+        the GDN kernels neither read nor write.
+        """
+        width = self.num_spec + 1
+        if self.num_spec_state_blocks >= width:
+            return rows[:, :width]
+        out = rows.new_full((rows.shape[0], width), NULL_BLOCK_ID)
+        out[:, : self.num_spec_state_blocks] = rows[:, : self.num_spec_state_blocks]
+        return out
+
     def build(  # type: ignore[override]
         self,
         common_prefix_len: int,
@@ -557,9 +584,9 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 )
                 # Padded sequences trail the spec decodes, so slice them off
                 # rather than gather with the host mask (an H2D copy + a kernel).
-                spec_state_indices_tensor = block_table_tensor[
-                    :num_spec_decodes, : self.num_spec + 1
-                ]
+                spec_state_indices_tensor = self._spec_state_indices(
+                    block_table_tensor[:num_spec_decodes]
+                )
                 non_spec_state_indices_tensor = None
                 # Padded sequences are always at the back, so the first
                 # num_spec_decodes + 1 entries of query_start_loc already
@@ -578,9 +605,9 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 non_spec_token_indx = index[:num_non_spec_tokens]
                 spec_token_indx = index[num_non_spec_tokens:]
 
-                spec_state_indices_tensor = block_table_tensor[
-                    spec_sequence_masks_cpu, : self.num_spec + 1
-                ]
+                spec_state_indices_tensor = self._spec_state_indices(
+                    block_table_tensor[spec_sequence_masks_cpu]
+                )
                 non_spec_state_indices_tensor = block_table_tensor[
                     non_spec_sequence_masks_cpu, 0
                 ]
@@ -902,9 +929,9 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 prefill_indices = non_spec_indices[m.num_decodes :]
         elif m.num_prefills == 0:
             # Same as build(): padded sequences trail the spec decodes.
-            spec_indices = blk_table[: m.num_spec_decodes, : self.num_spec + 1]
+            spec_indices = self._spec_state_indices(blk_table[: m.num_spec_decodes])
         else:
-            spec_indices = blk_table[masks, : self.num_spec + 1]
+            spec_indices = self._spec_state_indices(blk_table[masks])
             non_spec_indices = prefill_indices = blk_table[~masks, 0]
 
         if self._stage_spec_decode(
