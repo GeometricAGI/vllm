@@ -1303,7 +1303,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # accepted token) and replay the accepted drafts next step, instead of storing
     # it after every verify token. Bit-exact with the fused kernel, float32 state,
     # at most 4 draft tokens, and no prefix caching (Mamba "align" mode reads the
-    # per-position state slots). Off by default.
+    # per-position state slots). Compiled from source on first use (needs nvcc),
+    # cached in VLLM_GDN_DEFERRED_COMMIT_BUILD_DIR. Off by default. See
+    # docs/features/speculative_decoding/mtp.md.
     "VLLM_GDN_DEFERRED_STATE_COMMIT": lambda: bool(
         int(os.getenv("VLLM_GDN_DEFERRED_STATE_COMMIT", "0"))
     ),
