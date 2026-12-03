@@ -640,20 +640,27 @@ def _any_of(words: Iterable[bytes]) -> bytes:
             node = node.setdefault(word[i : i + 1], {})
         node[b""] = {}
 
-    def pattern(node: dict) -> bytes:
+    # Children before parents, without recursion: a word can be longer than
+    # the interpreter's recursion limit.
+    order = [trie]
+    for node in order:
+        order.extend(child for byte, child in node.items() if byte)
+    patterns: dict[int, bytes] = {}
+    for node in reversed(order):
         branches = [
-            re.escape(byte) + pattern(child)
+            re.escape(byte) + patterns.pop(id(child))
             for byte, child in sorted(node.items())
             if byte
         ]
-        if not branches:
-            return b""
         ends_here = b"" in node
-        if len(branches) == 1 and not ends_here:
-            return branches[0]
-        return b"(?:" + b"|".join(branches) + b")" + (b"?" if ends_here else b"")
-
-    return pattern(trie)
+        if not branches:
+            pattern = b""
+        elif len(branches) == 1 and not ends_here:
+            pattern = branches[0]
+        else:
+            pattern = b"(?:" + b"|".join(branches) + b")" + (b"?" if ends_here else b"")
+        patterns[id(node)] = pattern
+    return patterns[id(trie)]
 
 
 class PrefixTokenCache:
