@@ -490,3 +490,45 @@ def test_a_turn_abandoned_mid_prefill_still_supersedes_its_tail_on_retry():
     assert retry.is_finished()
     assert retry_cached
     assert len(pool._superseded_block_ids) == NUM_CACHEABLE_GROUPS
+
+
+def test_tail_is_superseded_by_a_turn_whose_tail_ends_a_block():
+    """A next turn whose reusable prompt boundary is a block boundary caches
+    a full block, not a partial tail, and still supersedes the tail it
+    resumed from."""
+    scheduler = _create_scheduler(num_blocks=64)
+    pool = scheduler.kv_cache_manager.block_pool
+    chats = _Chats(scheduler)
+    chats.run([(0, 0)], concurrency=1)
+
+    history = chats.histories[0]
+    prompt = history + [9_000_000 + i for i in range(BLOCK_SIZE + 1 - len(history))]
+    sampling_params = SamplingParams(max_tokens=1, ignore_eos=True)
+    sampling_params.update_from_generation_config({}, eos_token_id=100)
+    request = Request(
+        request_id="next-turn",
+        prompt_token_ids=prompt,
+        sampling_params=sampling_params,
+        pooling_params=None,
+        block_hasher=chats.block_hasher,
+    )
+    scheduler.add_request(request)
+    cached = None
+    for _ in range(20):
+        if request.is_finished():
+            break
+        output = scheduler.schedule()
+        scheduled = request.request_id in output.num_scheduled_tokens
+        if request.prefill_stats is not None and cached is None:
+            cached = request.prefill_stats.num_cached_tokens
+        prefilled = scheduled and request.num_computed_tokens >= request.num_tokens
+        scheduler.update_from_output(
+            output,
+            ModelRunnerOutput(
+                req_ids=[request.request_id] if scheduled else [],
+                sampled_token_ids=[[42] if prefilled else []] if scheduled else [],
+            ),
+        )
+    assert request.is_finished()
+    assert cached
+    assert len(pool._superseded_block_ids) == NUM_CACHEABLE_GROUPS

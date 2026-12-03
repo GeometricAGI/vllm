@@ -735,6 +735,8 @@ class SingleTypeKVCacheManager(ABC):
         if boundary_tokens <= 0 or boundary_tokens > num_tokens:
             return
         if boundary_tokens % self.block_size == 0:
+            # No partial entry: the tail ends the full block before it.
+            self._supersede_hit_tail_at_full_block(request, boundary_tokens)
             return
 
         blocks = self.req_to_blocks[request.request_id]
@@ -748,6 +750,23 @@ class SingleTypeKVCacheManager(ABC):
             kv_cache_group_id=self.kv_cache_group_id,
             block_size=self.block_size,
         )
+        self._supersede_hit_tail(request.request_id)
+
+    def _supersede_hit_tail_at_full_block(
+        self, request: Request, num_tokens: int
+    ) -> None:
+        """The same, when the longer tail the request has cached is the full
+        block ending at ``num_tokens`` rather than a partial entry."""
+        hit_tail = self._hit_tail_sources.get(request.request_id)
+        if hit_tail is None or num_tokens <= 0 or num_tokens % self.block_size:
+            return
+        blocks = self.req_to_blocks[request.request_id]
+        block_idx = num_tokens // self.block_size - 1
+        if block_idx >= len(blocks):
+            return
+        block = blocks[block_idx]
+        if block is hit_tail[0] or block.is_null or block.block_hash is None:
+            return
         self._supersede_hit_tail(request.request_id)
 
     def _supersede_hit_tail(self, request_id: str) -> None:
@@ -2764,6 +2783,8 @@ class MambaManager(SingleTypeKVCacheManager):
             if partial_hash is not None:
                 self.cached_blocks_this_step.add(partial_hash)
                 self._supersede_hit_tail(request.request_id)
+            else:
+                self._supersede_hit_tail_at_full_block(request, num_tokens)
         if num_cached_blocks_after > num_cached_blocks_before:
             blocks = self.req_to_blocks[request.request_id]
             for idx in range(num_cached_blocks_before, num_cached_blocks_after):
