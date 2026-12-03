@@ -704,6 +704,10 @@ _SPECULATIVE_DECODING_MODELS = {
         "vllm.models.deepseek_v41",
         "DSparkDeepseekV4ForCausalLM",
     ),
+    "DFlyDeepseekV41DraftModel": (
+        "vllm.models.deepseek_v41.nvidia.dfly",
+        "DFlyDeepseekV41DraftModel",
+    ),
     "DSparkMiniMaxDraftModel": (
         "vllm.models.minimax_m3.common.dspark",
         "MiniMaxM3DSparkForCausalLM",
