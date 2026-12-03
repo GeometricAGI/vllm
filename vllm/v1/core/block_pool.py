@@ -698,6 +698,25 @@ class BlockPool:
             self._superseded_block_ids.discard(block.block_id)
             self._superseded_free_blocks.pop(block.block_id, None)
 
+    def release_partial_hit(
+        self, block: KVCacheBlock, block_hash: BlockHashWithGroupId
+    ) -> None:
+        """Take back `record_partial_hit` for a request that left (preempted
+        or aborted) before it cached a longer tail.
+
+        Otherwise the request's own retry would count as a second request
+        branching from the tail, and the tail would never be superseded.
+        """
+        if block.block_hash != block_hash:
+            return  # Evicted since; its count went with it.
+        count = self._partial_hit_counts.get(block.block_id)
+        if count is None:
+            return
+        if count <= 1:
+            del self._partial_hit_counts[block.block_id]
+        else:
+            self._partial_hit_counts[block.block_id] = count - 1
+
     def mark_tail_superseded(
         self, block: KVCacheBlock, block_hash: BlockHashWithGroupId
     ) -> None:

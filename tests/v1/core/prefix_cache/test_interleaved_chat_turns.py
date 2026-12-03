@@ -30,7 +30,7 @@ from vllm.v1.kv_cache_interface import (
     SlidingWindowSpec,
 )
 from vllm.v1.outputs import ModelRunnerOutput
-from vllm.v1.request import Request
+from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
 pytestmark = pytest.mark.cpu_test
@@ -355,3 +355,65 @@ def test_tail_two_requests_branch_from_keeps_its_place():
     assert request.prefill_stats.num_cached_tokens == hit_tokens
     assert not pool._superseded_block_ids
     assert not pool._superseded_free_blocks
+
+
+def test_a_turn_abandoned_mid_prefill_still_supersedes_its_tail_on_retry():
+    """A request that leaves before it caches a longer tail gives back its
+    count on the tail it resumed from, so its retry is still the one request
+    that resumed from it, not a second branch."""
+    scheduler = _create_scheduler(num_blocks=64)
+    pool = scheduler.kv_cache_manager.block_pool
+    chats = _Chats(scheduler)
+    chats.run([(0, 0)], concurrency=1)
+
+    # A next turn too long for one step, so it is still prefilling after one.
+    prompt = list(chats.histories[0]) + [
+        9_000_000 + i for i in range(STEP_TOKENS + 200)
+    ]
+
+    def send(request_id: str) -> Request:
+        sampling_params = SamplingParams(max_tokens=1, ignore_eos=True)
+        sampling_params.update_from_generation_config({}, eos_token_id=100)
+        request = Request(
+            request_id=request_id,
+            prompt_token_ids=list(prompt),
+            sampling_params=sampling_params,
+            pooling_params=None,
+            block_hasher=chats.block_hasher,
+        )
+        scheduler.add_request(request)
+        return request
+
+    first = send("abandoned")
+    output = scheduler.schedule()
+    assert first.prefill_stats is not None
+    assert first.prefill_stats.num_cached_tokens > 0
+    assert first.num_computed_tokens < len(prompt)
+    assert sum(pool._partial_hit_counts.values()) == NUM_CACHEABLE_GROUPS
+    scheduler.update_from_output(
+        output,
+        ModelRunnerOutput(req_ids=[first.request_id], sampled_token_ids=[[]]),
+    )
+    scheduler.finish_requests(first.request_id, RequestStatus.FINISHED_ABORTED)
+    assert not pool._partial_hit_counts
+
+    retry = send("retry")
+    retry_cached = None
+    for _ in range(20):
+        if retry.is_finished():
+            break
+        output = scheduler.schedule()
+        scheduled = retry.request_id in output.num_scheduled_tokens
+        if retry.prefill_stats is not None and retry_cached is None:
+            retry_cached = retry.prefill_stats.num_cached_tokens
+        prefilled = scheduled and retry.num_computed_tokens >= retry.num_tokens
+        scheduler.update_from_output(
+            output,
+            ModelRunnerOutput(
+                req_ids=[retry.request_id] if scheduled else [],
+                sampled_token_ids=[[42] if prefilled else []] if scheduled else [],
+            ),
+        )
+    assert retry.is_finished()
+    assert retry_cached
+    assert len(pool._superseded_block_ids) == NUM_CACHEABLE_GROUPS
