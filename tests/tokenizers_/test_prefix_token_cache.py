@@ -394,6 +394,43 @@ def test_unsafe_reason(tokenizer, reason):
         assert found is not None and reason in found
 
 
+def test_the_boundary_pattern_finds_what_a_flat_alternation_finds():
+    """Factoring shared prefixes changes the time to search, not the matches."""
+    import random
+
+    import regex as re
+
+    words = [f"<|placeholder_{i}|>".encode() for i in range(300)]
+    words += ["<｜User｜>".encode(), "<｜Assistant｜>".encode(), "｜DSML｜".encode()]
+    words += [b"<think>", b"</think>", b"<a.b>", b"<a+b>"]
+    flat = re.compile(b"|".join(map(re.escape, words)))
+    factored = re.compile(prefix_token_cache._any_of(words))
+
+    rng = random.Random(0)
+    filler = ["<", "<|", "<|placeholder_", "｜", "<｜", "</", "<a", "x", " ", "数"]
+    for _ in range(50):
+        pieces = [
+            rng.choice(words).decode() if rng.random() < 0.3 else rng.choice(filler)
+            for _ in range(200)
+        ]
+        data = "".join(pieces).encode()
+        assert [m.span() for m in factored.finditer(data)] == [
+            m.span() for m in flat.finditer(data)
+        ]
+
+
+def test_the_boundary_pattern_prefers_the_longer_of_two_words():
+    import regex as re
+
+    pattern = re.compile(prefix_token_cache._any_of([b"<a>", b"<a>b", b"<c>"]))
+    assert [m[0] for m in pattern.finditer(b"<a>b <a> <c><a>c")] == [
+        b"<a>b",
+        b"<a>",
+        b"<c>",
+        b"<a>",
+    ]
+
+
 def test_boundary_tokens_leave_out_the_unsafe_added_tokens():
     tokenizer = _tokenizer(
         AddedToken("<u>", normalized=False),

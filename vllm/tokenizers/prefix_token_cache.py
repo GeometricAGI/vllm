@@ -624,6 +624,38 @@ def make_prefix_token_cache(tokenizer: object) -> "PrefixTokenCache | None":
     return PrefixTokenCache(backend, bounds, store)
 
 
+def _any_of(words: Iterable[bytes]) -> bytes:
+    """A pattern that matches any of `words`, with shared prefixes factored.
+
+    A flat alternation retries every word at each place one could start, so
+    1,283 words that nearly all start with "<" cost 0.8 s per MB of HTML and
+    0.15 s per MB of CJK text. Factored into a trie, each place costs one
+    walk down the bytes that still match: 5 to 10 ms per MB of either.
+    Where one word is a prefix of another, the longer one matches.
+    """
+    trie: dict = {}
+    for word in words:
+        node = trie
+        for i in range(len(word)):
+            node = node.setdefault(word[i : i + 1], {})
+        node[b""] = {}
+
+    def pattern(node: dict) -> bytes:
+        branches = [
+            re.escape(byte) + pattern(child)
+            for byte, child in sorted(node.items())
+            if byte
+        ]
+        if not branches:
+            return b""
+        ends_here = b"" in node
+        if len(branches) == 1 and not ends_here:
+            return branches[0]
+        return b"(?:" + b"|".join(branches) + b")" + (b"?" if ends_here else b"")
+
+    return pattern(trie)
+
+
 class PrefixTokenCache:
     """Tokenizes a prompt after the longest prefix `store` holds ids for.
 
@@ -649,7 +681,7 @@ class PrefixTokenCache:
             self._ids_of[content.encode()] = tid
         # One pass for any number of boundaries; unsafe_reason rules out two
         # that could match at one place, so the order does not matter.
-        self._pattern = re.compile(b"|".join(map(re.escape, self._ids_of)))
+        self._pattern = re.compile(_any_of(self._ids_of))
         self._boundary_ids = np.array(
             sorted(set(self._ids_of.values())), dtype=np.uint32
         )
