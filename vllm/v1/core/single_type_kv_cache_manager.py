@@ -155,6 +155,11 @@ class SingleTypeKVCacheManager(ABC):
         # empty elsewhere.
         self._partial_hit_reqs: dict[str, tuple[int, KVCacheBlock]] = {}
         self._pending_cow_copies: list[tuple[KVCacheBlock, KVCacheBlock]] = []
+        # The cached prompt tail each request resumed from, and its key, until
+        # the request caches a longer tail of its own.
+        self._hit_tail_sources: dict[
+            str, tuple[KVCacheBlock, BlockHashWithGroupId]
+        ] = {}
         # Boundary-state offload hand-off for external KV connectors. A mamba
         # "align" block table is not append-only (interior states are
         # nulled/freed and speculative blocks relocate in place), so a
@@ -330,8 +335,15 @@ class SingleTypeKVCacheManager(ABC):
             # allocate_new_blocks; cap the cached count at the full blocks so
             # cache_blocks() re-caches the private copy once full.
             block_idx = num_local_computed_tokens // self.block_size
-            self._partial_hit_reqs[request_id] = (block_idx, new_computed_blocks[-1])
+            source_block = new_computed_blocks[-1]
+            self._partial_hit_reqs[request_id] = (block_idx, source_block)
             self.num_cached_block[request_id] = block_idx
+            if source_block.block_hash is not None:
+                self.block_pool.record_partial_hit(source_block)
+                self._hit_tail_sources[request_id] = (
+                    source_block,
+                    source_block.block_hash,
+                )
 
     def allocate_external_computed_blocks(
         self,
@@ -591,6 +603,8 @@ class SingleTypeKVCacheManager(ABC):
         if boundary_tokens == 0 or boundary_tokens > num_tokens:
             return
         if boundary_tokens % self.block_size == 0:
+            # No partial entry: the tail ends the full block before it.
+            self._supersede_hit_tail_at_full_block(request, boundary_tokens)
             return
 
         blocks = self.req_to_blocks[request.request_id]
@@ -604,6 +618,31 @@ class SingleTypeKVCacheManager(ABC):
             kv_cache_group_id=self.kv_cache_group_id,
             block_size=self.block_size,
         )
+        self._supersede_hit_tail(request.request_id)
+
+    def _supersede_hit_tail_at_full_block(
+        self, request: Request, num_tokens: int
+    ) -> None:
+        """The same, when the longer tail the request has cached is the full
+        block ending at ``num_tokens`` rather than a partial entry."""
+        hit_tail = self._hit_tail_sources.get(request.request_id)
+        if hit_tail is None or num_tokens <= 0 or num_tokens % self.block_size:
+            return
+        blocks = self.req_to_blocks[request.request_id]
+        block_idx = num_tokens // self.block_size - 1
+        if block_idx >= len(blocks):
+            return
+        block = blocks[block_idx]
+        if block is hit_tail[0] or block.is_null or block.block_hash is None:
+            return
+        self._supersede_hit_tail(request.request_id)
+
+    def _supersede_hit_tail(self, request_id: str) -> None:
+        """Let the tail this request resumed from be evicted first: the
+        request has cached a longer one."""
+        hit_tail = self._hit_tail_sources.pop(request_id, None)
+        if hit_tail is not None:
+            self.block_pool.record_tail_extended(*hit_tail)
 
     @classmethod
     def reachable_block_mask(
@@ -650,6 +689,11 @@ class SingleTypeKVCacheManager(ABC):
         req_blocks = self.req_to_blocks.pop(request_id, [])
         self.num_cached_block.pop(request_id, None)
         self._partial_hit_reqs.pop(request_id, None)
+        hit_tail = self._hit_tail_sources.pop(request_id, None)
+        if hit_tail is not None:
+            # Leaving before it cached a longer tail: it no longer counts as
+            # a request that resumed from this one.
+            self.block_pool.release_partial_hit(*hit_tail)
         return trim_null_head(req_blocks)
 
     def free(self, request_id: str) -> None:
@@ -2176,6 +2220,9 @@ class MambaManager(SingleTypeKVCacheManager):
             )
             if partial_hash is not None:
                 self.cached_blocks_this_step.add(partial_hash)
+                self._supersede_hit_tail(request.request_id)
+            else:
+                self._supersede_hit_tail_at_full_block(request, num_tokens)
         if num_cached_blocks_after > num_cached_blocks_before:
             blocks = self.req_to_blocks[request.request_id]
             for idx in range(num_cached_blocks_before, num_cached_blocks_after):

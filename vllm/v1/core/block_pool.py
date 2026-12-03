@@ -157,6 +157,16 @@ class BlockPool:
             self.blocks
         )
         self.cached_block_hashes_by_block: dict[int, set[BlockHashWithGroupId]] = {}
+        # For each cached block holding a prompt tail: the requests that
+        # resumed from the tail and are still to cache a longer one, and the
+        # requests that have.
+        self._partial_hit_counts: dict[int, int] = {}
+        self._tail_extension_counts: dict[int, int] = {}
+        # Blocks whose prompt tail exactly one request has extended, with no
+        # other request resuming from it. Those in the free queue, oldest
+        # first, are evicted before any other cached block.
+        self._superseded_block_ids: set[int] = set()
+        self._superseded_free_blocks: dict[int, KVCacheBlock] = {}
 
         # To represent a placeholder block with block_id=0.
         # The ref_cnt of null_block is not maintained, needs special care to
@@ -610,6 +620,11 @@ class BlockPool:
         if block.block_hash is None:
             return []
 
+        if self._partial_hit_counts or self._tail_extension_counts:
+            self._partial_hit_counts.pop(block.block_id, None)
+            self._tail_extension_counts.pop(block.block_id, None)
+            self._superseded_block_ids.discard(block.block_id)
+            self._superseded_free_blocks.pop(block.block_id, None)
         block_hashes = [block.block_hash]
         block_hashes.extend(self.cached_block_hashes_by_block.pop(block.block_id, ()))
 
@@ -678,6 +693,86 @@ class BlockPool:
             # `num_tokens` only applies to the first (primary) insertion.
             self._insert_block_hash(block_hash, dst_block, num_tokens=num_tokens)
 
+    def record_partial_hit(self, block: KVCacheBlock) -> None:
+        """Count a request resuming from a prompt tail inside ``block``."""
+        self._partial_hit_counts[block.block_id] = (
+            self._partial_hit_counts.get(block.block_id, 0) + 1
+        )
+        self._update_tail_superseded(block)
+
+    def release_partial_hit(
+        self, block: KVCacheBlock, block_hash: BlockHashWithGroupId
+    ) -> None:
+        """Take back `record_partial_hit` for a request that left (preempted
+        or aborted) before it cached a longer tail.
+
+        Otherwise the request's own retry would count as a second request
+        branching from the tail, and the tail would never be superseded.
+        """
+        if self._end_partial_hit(block, block_hash):
+            self._update_tail_superseded(block)
+
+    def record_tail_extended(
+        self, block: KVCacheBlock, block_hash: BlockHashWithGroupId
+    ) -> None:
+        """Count a request that resumed from the prompt tail ``block_hash``
+        inside ``block`` caching a longer tail of its own.
+
+        Once exactly one request has, and no other is resuming from the
+        tail, the chat has moved past it: a block holding only that tail is
+        evicted before other cached blocks from then on. A tail that several
+        requests have extended is a shared prefix and keeps its place.
+        """
+        if self._end_partial_hit(block, block_hash):
+            self._tail_extension_counts[block.block_id] = (
+                self._tail_extension_counts.get(block.block_id, 0) + 1
+            )
+            self._update_tail_superseded(block)
+
+    def _end_partial_hit(
+        self, block: KVCacheBlock, block_hash: BlockHashWithGroupId
+    ) -> bool:
+        if block.block_hash != block_hash:
+            return False  # Evicted since; its counts went with it.
+        count = self._partial_hit_counts.get(block.block_id)
+        if count is None:
+            return False
+        if count <= 1:
+            del self._partial_hit_counts[block.block_id]
+        else:
+            self._partial_hit_counts[block.block_id] = count - 1
+        return True
+
+    def _update_tail_superseded(self, block: KVCacheBlock) -> None:
+        block_id = block.block_id
+        if (
+            self._tail_extension_counts.get(block_id) == 1
+            and block_id not in self._partial_hit_counts
+            and block_id not in self.cached_block_hashes_by_block
+        ):
+            self._superseded_block_ids.add(block_id)
+            if block.ref_cnt == 0:
+                self._superseded_free_blocks[block_id] = block
+        else:
+            self._superseded_block_ids.discard(block_id)
+            self._superseded_free_blocks.pop(block_id, None)
+
+    def _popleft_superseded_first(self, num_blocks: int) -> list[KVCacheBlock]:
+        """Pop free blocks, taking a superseded tail in place of each cached
+        block the queue would give up."""
+        queue = self.free_block_queue
+        superseded = self._superseded_free_blocks
+        ret: list[KVCacheBlock] = []
+        for _ in range(num_blocks):
+            head = queue.fake_free_list_head.next_free_block
+            if superseded and head is not None and head.block_hash is not None:
+                block = superseded.pop(next(iter(superseded)))
+                queue.remove(block)
+            else:
+                block = queue.popleft()
+            ret.append(block)
+        return ret
+
     def get_new_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
         """Get new blocks from the free block pool.
 
@@ -693,7 +788,11 @@ class BlockPool:
         if num_blocks > self.get_num_free_blocks():
             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
 
-        ret: list[KVCacheBlock] = self.free_block_queue.popleft_n(num_blocks)
+        ret: list[KVCacheBlock] = (
+            self._popleft_superseded_first(num_blocks)
+            if self._superseded_free_blocks
+            else self.free_block_queue.popleft_n(num_blocks)
+        )
 
         if self._reuse_watchers:
             self._notify_reuse(ret)
@@ -787,6 +886,8 @@ class BlockPool:
             # candidate), so remove it.
             if block.ref_cnt == 0:
                 self.free_block_queue.remove(block)
+                if self._superseded_free_blocks:
+                    self._superseded_free_blocks.pop(block.block_id, None)
             block.ref_cnt += 1
             if self.metrics_collector:
                 self.metrics_collector.on_block_accessed(block)
@@ -830,6 +931,8 @@ class BlockPool:
                 else:
                     # FIFO reuse of cached blocks for LRU eviction behavior.
                     blocks_to_evict_last.append(block)
+                    if block.block_id in self._superseded_block_ids:
+                        self._superseded_free_blocks[block.block_id] = block
 
         # Blocks to reuse first are prepended to the front of the free queue.
         self.free_block_queue.prepend_n(blocks_to_evict_first)
@@ -881,6 +984,10 @@ class BlockPool:
         # new map created after the startup gc.freeze() would not be frozen.
         self.cached_block_hash_to_block.clear()
         self.cached_block_hashes_by_block.clear()
+        self._partial_hit_counts.clear()
+        self._superseded_block_ids.clear()
+        self._superseded_free_blocks.clear()
+        self._tail_extension_counts.clear()
         if self._reuse_watchers:
             self._notify_reuse(
                 [self.blocks[block_id] for block_id in list(self._reuse_watchers)]
