@@ -357,6 +357,45 @@ def test_tail_two_requests_branch_from_keeps_its_place():
     assert not pool._superseded_free_blocks
 
 
+def test_superseded_tail_stays_superseded_when_a_branch_from_it_is_abandoned():
+    """A second request that resumes from a superseded tail and leaves before
+    it caches a longer one does not make the tail a shared prefix."""
+    scheduler = _create_scheduler(num_blocks=64)
+    pool = scheduler.kv_cache_manager.block_pool
+    chats = _Chats(scheduler)
+    chats.run([(0, 0), (0, 1)], concurrency=1)
+    superseded = set(pool._superseded_block_ids)
+    assert len(superseded) == NUM_CACHEABLE_GROUPS
+
+    # Another continuation of the opening, too long to prefill in one step.
+    branch = list(chats.histories[0][:OPENING_TOKENS]) + [
+        9_000_000 + i for i in range(STEP_TOKENS + 200)
+    ]
+    sampling_params = SamplingParams(max_tokens=1, ignore_eos=True)
+    sampling_params.update_from_generation_config({}, eos_token_id=100)
+    request = Request(
+        request_id="branch",
+        prompt_token_ids=branch,
+        sampling_params=sampling_params,
+        pooling_params=None,
+        block_hasher=chats.block_hasher,
+    )
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+    assert request.num_computed_tokens < len(branch)
+    assert not pool._superseded_block_ids
+    assert pool._branched_superseded_block_ids == superseded
+    scheduler.update_from_output(
+        output,
+        ModelRunnerOutput(req_ids=[request.request_id], sampled_token_ids=[[]]),
+    )
+
+    scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+    assert pool._superseded_block_ids == superseded
+    assert set(pool._superseded_free_blocks) == superseded
+    assert not pool._branched_superseded_block_ids
+
+
 def test_a_turn_abandoned_mid_prefill_still_supersedes_its_tail_on_retry():
     """A request that leaves before it caches a longer tail gives back its
     count on the tail it resumed from, so its retry is still the one request

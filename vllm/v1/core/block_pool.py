@@ -164,6 +164,9 @@ class BlockPool:
         # before any other cached block.
         self._superseded_block_ids: set[int] = set()
         self._superseded_free_blocks: dict[int, KVCacheBlock] = {}
+        # Superseded blocks a second request has since resumed from. They are
+        # superseded again if that request leaves without extending the tail.
+        self._branched_superseded_block_ids: set[int] = set()
 
         # To represent a placeholder block with block_id=0.
         # The ref_cnt of null_block is not maintained, needs special care to
@@ -621,6 +624,7 @@ class BlockPool:
             self._partial_hit_counts.pop(block.block_id, None)
             self._superseded_block_ids.discard(block.block_id)
             self._superseded_free_blocks.pop(block.block_id, None)
+            self._branched_superseded_block_ids.discard(block.block_id)
         block_hashes = [block.block_hash]
         block_hashes.extend(self.cached_block_hashes_by_block.pop(block.block_id, ()))
 
@@ -695,7 +699,9 @@ class BlockPool:
         self._partial_hit_counts[block.block_id] = count
         if count > 1:
             # Several requests branch from this tail: it is a shared prefix.
-            self._superseded_block_ids.discard(block.block_id)
+            if block.block_id in self._superseded_block_ids:
+                self._superseded_block_ids.remove(block.block_id)
+                self._branched_superseded_block_ids.add(block.block_id)
             self._superseded_free_blocks.pop(block.block_id, None)
 
     def release_partial_hit(
@@ -705,7 +711,9 @@ class BlockPool:
         or aborted) before it cached a longer tail.
 
         Otherwise the request's own retry would count as a second request
-        branching from the tail, and the tail would never be superseded.
+        branching from the tail, and the tail would never be superseded. A
+        tail that was superseded before this request resumed from it is
+        superseded again once no such request is left.
         """
         if block.block_hash != block_hash:
             return  # Evicted since; its count went with it.
@@ -714,8 +722,13 @@ class BlockPool:
             return
         if count <= 1:
             del self._partial_hit_counts[block.block_id]
-        else:
-            self._partial_hit_counts[block.block_id] = count - 1
+            return
+        self._partial_hit_counts[block.block_id] = count - 1
+        if count == 2 and block.block_id in self._branched_superseded_block_ids:
+            self._branched_superseded_block_ids.remove(block.block_id)
+            self._superseded_block_ids.add(block.block_id)
+            if block.ref_cnt == 0:
+                self._superseded_free_blocks[block.block_id] = block
 
     def mark_tail_superseded(
         self, block: KVCacheBlock, block_hash: BlockHashWithGroupId
@@ -979,6 +992,7 @@ class BlockPool:
         self._partial_hit_counts.clear()
         self._superseded_block_ids.clear()
         self._superseded_free_blocks.clear()
+        self._branched_superseded_block_ids.clear()
         if self._reuse_watchers:
             self._notify_reuse(
                 [self.blocks[block_id] for block_id in list(self._reuse_watchers)]
