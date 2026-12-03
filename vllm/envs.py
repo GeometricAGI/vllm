@@ -134,6 +134,7 @@ if TYPE_CHECKING:
     VLLM_USE_HW_AGNOSTIC: bool = False
     VLLM_ENABLE_FLA_PACKED_RECURRENT_DECODE: bool = True
     VLLM_GDN_DECODE_KERNEL: Literal["cuda", "triton"] = "cuda"
+    VLLM_GDN_DEFERRED_STATE_COMMIT: bool = False
     VLLM_DISABLE_PYNCCL: bool = False
     VLLM_USE_OINK_OPS: bool = False
     VLLM_MXFP4_EMULATION_DEQUANT_AT_LOAD: bool = False
@@ -1304,6 +1305,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "cuda",
         ["cuda", "triton"],
         case_sensitive=False,
+    ),
+    # GDN MTP decode: store the recurrent state once per step (after the always-
+    # accepted token) and replay the accepted drafts next step, instead of storing
+    # it after every verify token. Bit-exact with the fused kernel, float32 state,
+    # at most 4 draft tokens, and no prefix caching (Mamba "align" mode reads the
+    # per-position state slots). Compiled from source on first use (needs nvcc),
+    # cached in VLLM_GDN_DEFERRED_COMMIT_BUILD_DIR. Off by default. See
+    # docs/features/speculative_decoding/mtp.md.
+    "VLLM_GDN_DEFERRED_STATE_COMMIT": lambda: bool(
+        int(os.getenv("VLLM_GDN_DEFERRED_STATE_COMMIT", "0"))
     ),
     # Disable pynccl (using torch.distributed instead)
     "VLLM_DISABLE_PYNCCL": lambda: (

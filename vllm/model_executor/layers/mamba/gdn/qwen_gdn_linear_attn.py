@@ -49,6 +49,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateShapeCalculator,
     is_conv_state_dim_first,
 )
+from vllm.model_executor.layers.mamba.ops import gdn_deferred_commit
 from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
     causal_conv1d_fn,
     causal_conv1d_update,
@@ -890,6 +891,21 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         if self.speculative_config is not None:
             logger.info_once("GDN spec decode kernel: %s", self.gdn_decode_kernel)
 
+        self.gdn_deferred_commit = (
+            envs.VLLM_GDN_DEFERRED_STATE_COMMIT and self.speculative_config is not None
+        )
+        if self.gdn_deferred_commit:
+            reason = self._gdn_deferred_commit_unsupported_reason()
+            if reason is not None:
+                raise ValueError(
+                    f"VLLM_GDN_DEFERRED_STATE_COMMIT=1 is not supported: {reason}"
+                )
+            gdn_deferred_commit.load()
+            logger.info_once(
+                "GDN deferred state commit: the MTP decode stores the state once "
+                "per step and replays accepted drafts"
+            )
+
         compilation_config = get_current_vllm_config().compilation_config
         if prefix in compilation_config.static_forward_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
@@ -897,6 +913,25 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
 
     def get_prefill_checkpoint_alignment(self) -> int | None:
         return self._checkpoint_alignment
+
+    def _gdn_deferred_commit_unsupported_reason(self) -> str | None:
+        if not current_platform.is_cuda():
+            return "CUDA only"
+        if self.gdn_decode_kernel != "cuda":
+            return "it needs the fused CUDA GDN decode kernel"
+        if self.cache_config.mamba_cache_mode != "none":
+            return (
+                "prefix caching keeps Mamba checkpoints from the per-position state "
+                "slots ('align' mode); run with --no-enable-prefix-caching"
+            )
+        if not 1 <= self.num_spec <= gdn_deferred_commit.MAX_DRAFT_TOKENS:
+            return (
+                f"it supports 1 to {gdn_deferred_commit.MAX_DRAFT_TOKENS} draft "
+                f"tokens, not {self.num_spec}"
+            )
+        if self.get_state_dtype()[1] != torch.float32:
+            return "it needs a float32 recurrent state (mamba_ssm_dtype)"
+        return None
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec | None:
         spec = super().get_kv_cache_spec(vllm_config)
@@ -1967,6 +2002,15 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # 2. Recurrent attention
 
         # 2.1: Process the multi-query part
+        if spec_sequence_masks is not None and self.gdn_deferred_commit:
+            # slot[0] holds the state after the always-accepted token: write the
+            # accepted state where this path reads it, slot[accepted - 1].
+            num_spec = attn_metadata.num_spec_decodes
+            gdn_deferred_commit.materialize(
+                spec_state_indices_tensor[:num_spec],  # type: ignore[index]
+                num_accepted_tokens[:num_spec],  # type: ignore[index]
+                ssm_state,
+            )
         if spec_sequence_masks is not None:
             core_attn_out_spec, last_recurrent_state = (
                 fused_sigmoid_gating_delta_rule_update(
@@ -1988,6 +2032,19 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     use_qk_l2norm_in_kernel=True,
                 )
             )
+            if self.gdn_deferred_commit:
+                # Back to the deferred layout: this window's drafts into slot[1].
+                num_spec = attn_metadata.num_spec_decodes
+                gdn_deferred_commit.save_drafts(
+                    mixed_qkv_spec,  # type: ignore[arg-type]
+                    a_spec,
+                    b_spec,
+                    self.A_log,
+                    self.dt_bias,
+                    spec_state_indices_tensor[:num_spec],  # type: ignore[index]
+                    spec_query_start_loc[: num_spec + 1],  # type: ignore[index]
+                    ssm_state,
+                )
         else:
             core_attn_out_spec, last_recurrent_state = None, None
 
@@ -2372,7 +2429,12 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         assert num_accepted_tokens is not None
 
         num_requests = attn_metadata.num_spec_decodes
-        fused_mtp_decode_impl()(
+        decode = (
+            gdn_deferred_commit.decode
+            if self.gdn_deferred_commit
+            else fused_mtp_decode_impl()
+        )
+        decode(
             mixed_qkv=mixed_qkv,
             a=a,
             b=b,
