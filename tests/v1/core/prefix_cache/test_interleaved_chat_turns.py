@@ -384,7 +384,6 @@ def test_superseded_tail_stays_superseded_when_a_branch_from_it_is_abandoned():
     output = scheduler.schedule()
     assert request.num_computed_tokens < len(branch)
     assert not pool._superseded_block_ids
-    assert pool._branched_superseded_block_ids == superseded
     scheduler.update_from_output(
         output,
         ModelRunnerOutput(req_ids=[request.request_id], sampled_token_ids=[[]]),
@@ -393,7 +392,42 @@ def test_superseded_tail_stays_superseded_when_a_branch_from_it_is_abandoned():
     scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
     assert pool._superseded_block_ids == superseded
     assert set(pool._superseded_free_blocks) == superseded
-    assert not pool._branched_superseded_block_ids
+
+
+def test_tail_is_superseded_when_a_concurrent_branch_from_it_is_abandoned():
+    """Of two requests resuming from a tail at once, one caches a longer tail
+    and the other leaves before it does: the tail has one continuation."""
+    scheduler = _create_scheduler(num_blocks=64)
+    pool = scheduler.kv_cache_manager.block_pool
+    chats = _Chats(scheduler)
+    chats.run([(0, 0)], concurrency=1)
+
+    def send(request_id: str, new_tokens: list[int]) -> Request:
+        sampling_params = SamplingParams(max_tokens=1, ignore_eos=True)
+        sampling_params.update_from_generation_config({}, eos_token_id=100)
+        request = Request(
+            request_id=request_id,
+            prompt_token_ids=list(chats.histories[0]) + new_tokens,
+            sampling_params=sampling_params,
+            pooling_params=None,
+            block_hasher=chats.block_hasher,
+        )
+        scheduler.add_request(request)
+        return request
+
+    # The next turn, and a continuation too long to prefill in one step.
+    next_turn = send("next-turn", [7] * 20)
+    abandoned = send("abandoned", [9_000_000 + i for i in range(STEP_TOKENS + 200)])
+    output = scheduler.schedule()
+    assert next_turn.request_id in output.num_scheduled_tokens
+    assert abandoned.request_id in output.num_scheduled_tokens
+    assert abandoned.num_computed_tokens < abandoned.num_tokens
+    assert sum(pool._tail_extension_counts.values()) == NUM_CACHEABLE_GROUPS
+    assert sum(pool._partial_hit_counts.values()) == NUM_CACHEABLE_GROUPS
+    assert not pool._superseded_block_ids
+
+    scheduler.finish_requests(abandoned.request_id, RequestStatus.FINISHED_ABORTED)
+    assert len(pool._superseded_block_ids) == NUM_CACHEABLE_GROUPS
 
 
 def test_a_turn_abandoned_mid_prefill_still_supersedes_its_tail_on_retry():

@@ -755,7 +755,7 @@ class SingleTypeKVCacheManager(ABC):
         request has cached a longer one."""
         hit_tail = self._hit_tail_sources.pop(request_id, None)
         if hit_tail is not None:
-            self.block_pool.mark_tail_superseded(*hit_tail)
+            self.block_pool.record_tail_extended(*hit_tail)
 
     @classmethod
     def reachable_block_mask(
