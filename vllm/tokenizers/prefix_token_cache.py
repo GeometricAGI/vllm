@@ -640,27 +640,34 @@ def _any_of(words: Iterable[bytes]) -> bytes:
             node = node.setdefault(word[i : i + 1], {})
         node[b""] = {}
 
-    # Children before parents, without recursion: a word can be longer than
-    # the interpreter's recursion limit.
-    order = [trie]
-    for node in order:
-        order.extend(child for byte, child in node.items() if byte)
-    patterns: dict[int, bytes] = {}
-    for node in reversed(order):
-        branches = [
-            re.escape(byte) + patterns.pop(id(child))
-            for byte, child in sorted(node.items())
-            if byte
-        ]
-        ends_here = b"" in node
+    # Written out in one pass with an explicit stack, into pieces joined once:
+    # a word can be longer than the interpreter's recursion limit, and
+    # building each node's pattern from its children's would copy a long
+    # unbranched word once per byte.
+    pieces: list[bytes] = []
+    stack: list[dict | bytes] = [trie]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, bytes):
+            pieces.append(item)
+            continue
+        branches = sorted((byte, child) for byte, child in item.items() if byte)
         if not branches:
-            pattern = b""
-        elif len(branches) == 1 and not ends_here:
-            pattern = branches[0]
-        else:
-            pattern = b"(?:" + b"|".join(branches) + b")" + (b"?" if ends_here else b"")
-        patterns[id(node)] = pattern
-    return patterns[id(trie)]
+            continue
+        ends_here = b"" in item
+        if len(branches) == 1 and not ends_here:
+            byte, child = branches[0]
+            pieces.append(re.escape(byte))
+            stack.append(child)
+            continue
+        stack.append(b")?" if ends_here else b")")
+        for i, (byte, child) in enumerate(reversed(branches)):
+            stack.append(child)
+            stack.append(re.escape(byte))
+            if i < len(branches) - 1:
+                stack.append(b"|")
+        pieces.append(b"(?:")
+    return b"".join(pieces)
 
 
 class PrefixTokenCache:
