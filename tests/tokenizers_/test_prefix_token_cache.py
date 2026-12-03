@@ -444,6 +444,16 @@ def test_the_boundary_pattern_takes_a_word_longer_than_the_recursion_limit():
     ]
 
 
+def test_boundaries_too_deeply_nested_to_factor_fall_back_to_a_flat_pattern():
+    # Word i shares i bytes with every later word and then leaves them, so the
+    # factored pattern nests one group per word: too deep for the parser.
+    n = 600
+    words = [b"<" + b"a" * i + b"b" + b"c" * (n - i) + b">" for i in range(n)]
+    pattern = prefix_token_cache._compile_any_of(words)
+    data = b"<aab" + words[5] + b"<a" + words[n - 1] + words[0]
+    assert [m[0] for m in pattern.finditer(data)] == [words[5], words[n - 1], words[0]]
+
+
 def test_boundary_tokens_leave_out_the_unsafe_added_tokens():
     tokenizer = _tokenizer(
         AddedToken("<u>", normalized=False),
