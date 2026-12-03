@@ -1324,7 +1324,8 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                 logger.warning_once(
                     "VLLM_FLASHINFER_FP8KV_SPLIT_PREFILL is set but ignored for "
                     "layers %s: %s.",
-                    layer_names,
+                    # warning_once caches its arguments, so they must be hashable.
+                    ", ".join(layer_names),
                     "; ".join(unsupported),
                 )
             else:

@@ -68,6 +68,36 @@ llm = LLM(
 )
 ```
 
+### FlashInfer Prefill on an FP8 KV Cache: Split Mode
+
+On GPUs where FlashInfer's prefill runs its fa2 kernels with a bfloat16 query
+(for example SM120, the RTX PRO 6000), the regular prefill path reads every key
+and value from the fp8 cache, including the step's own new tokens, and fa2's
+fp8-KV prefill runs well below its bfloat16 rate. With
+`VLLM_FLASHINFER_FP8KV_SPLIT_PREFILL=1`, prefill attention runs in two passes
+instead: the step's new tokens attend to their own bfloat16 keys and values
+(causal), earlier chunks attend to the fp8 cache, and the two results are merged
+by log-sum-exp. Decode is unchanged.
+
+```bash
+VLLM_FLASHINFER_FP8KV_SPLIT_PREFILL=1 vllm serve <model> \
+  --attention-backend FLASHINFER \
+  --kv-cache-dtype fp8
+```
+
+The split applies only with an fp8 KV cache, no decode context parallelism, no
+attention sinks, no sliding window, and an unquantized prefill query (on SM90
+and SM100 the prefill query is fp8, so the split stays off there). If any of
+these does not hold, vLLM logs a warning at startup and uses the regular path.
+
+It also changes the numerics slightly: new tokens no longer go through fp8, so
+a fresh prompt's attention matches a bfloat16 KV cache. Measured on an RTX PRO
+6000 with Qwen3.8-27B (W4A4, FP8 KV, MTP), it cut a 16,384-token prefill step's
+attention time by 18% on a mix of fresh and chunked prompts (37% for fresh
+prompts alone) and raised end-to-end throughput by 3.2% on traffic with
+16 input tokens per output token, with no measurable change on a 172-item
+reasoning suite over five rounds. It is off by default.
+
 ---
 
 ## Examples
