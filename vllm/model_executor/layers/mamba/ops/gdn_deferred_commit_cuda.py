@@ -562,11 +562,14 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_deferred_kernel(
 }
 
 // Writes the state after the last accepted token into slot[accepted - 1], the
-// layout the Triton spec-decode path reads. Run before that path.
+// layout the Triton spec-decode path reads, or with `in_place` back into
+// slot[0], for a layout that keeps only slot[0] and slot[1] (the Triton path then
+// reads slot[0]). Run before that path. In place is safe: each warp replays and
+// stores only its own value rows, and the next chunk's prefetch reads other rows.
 template <typename StateT>
 __global__ __launch_bounds__(kThreads, 2) void gdn_materialize_kernel(
     const int* __restrict__ state_indices, const int* __restrict__ num_accepted_tokens,
-    StateT* __restrict__ state, int state_indices_width, int64_t slot_stride) {
+    StateT* __restrict__ state, int state_indices_width, int64_t slot_stride, bool in_place) {
   const int request = blockIdx.x;
   const int value_head = blockIdx.y;
   const int tid = threadIdx.x;
@@ -579,7 +582,8 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_materialize_kernel(
   }
   const int commit_slot = state_indices[request * state_indices_width];
   const int draft_slot = state_indices[request * state_indices_width + 1];
-  const int target_slot = state_indices[request * state_indices_width + pending];
+  const int target_slot =
+      in_place ? commit_slot : state_indices[request * state_indices_width + pending];
   if (commit_slot <= 0 || draft_slot <= 0 || target_slot <= 0) {
     return;
   }
@@ -846,7 +850,8 @@ void decode(at::Tensor mixed_qkv, at::Tensor a, at::Tensor b, at::Tensor a_log,
   TORCH_CHECK(error == cudaSuccess, "GDN deferred decode launch failed: ", cudaGetErrorString(error));
 }
 
-void materialize(at::Tensor state_indices, at::Tensor num_accepted_tokens, at::Tensor state) {
+void materialize(at::Tensor state_indices, at::Tensor num_accepted_tokens, at::Tensor state,
+                 bool in_place) {
   const c10::cuda::CUDAGuard guard(state.device());
   TORCH_CHECK(state_indices.dim() == 2 && state_indices.is_contiguous() &&
                   state_indices.scalar_type() == at::kInt && state_indices.size(1) >= 2,
@@ -867,7 +872,7 @@ void materialize(at::Tensor state_indices, at::Tensor num_accepted_tokens, at::T
   gdn_materialize_kernel<float><<<grid, kThreads, 0, stream>>>(
       state_indices.data_ptr<int>(), num_accepted_tokens.data_ptr<int>(),
       static_cast<float*>(state.data_ptr()), static_cast<int>(state_indices.size(1)),
-      state.stride(0));
+      state.stride(0), in_place);
   const cudaError_t error = cudaGetLastError();
   TORCH_CHECK(error == cudaSuccess, "GDN materialize launch failed: ", cudaGetErrorString(error));
 }
@@ -903,7 +908,8 @@ void save_drafts(at::Tensor mixed_qkv, at::Tensor a, at::Tensor b, at::Tensor a_
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("decode", &decode, "GDN MTP decode with deferred state commit");
-  m.def("materialize", &materialize, "Write the accepted state into slot[accepted - 1]");
+  m.def("materialize", &materialize,
+        "Write the accepted state into slot[accepted - 1], or slot[0] in place");
   m.def("save_drafts", &save_drafts, "Store a window's draft inputs in slot[1]");
 }
 """
