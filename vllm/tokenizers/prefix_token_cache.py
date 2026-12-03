@@ -624,6 +624,71 @@ def make_prefix_token_cache(tokenizer: object) -> "PrefixTokenCache | None":
     return PrefixTokenCache(backend, bounds, store)
 
 
+def _any_of(words: Iterable[bytes]) -> bytes:
+    """A pattern that matches any of `words`, with shared prefixes factored.
+
+    A flat alternation retries every word at each place one could start, so
+    1,283 words that nearly all start with "<" cost 0.8 s per MB of HTML and
+    0.15 s per MB of CJK text. Factored into a trie, each place costs one
+    walk down the bytes that still match: 5 to 10 ms per MB of either.
+    Where one word is a prefix of another, the longer one matches.
+    """
+    trie: dict = {}
+    for word in words:
+        node = trie
+        for i in range(len(word)):
+            node = node.setdefault(word[i : i + 1], {})
+        node[b""] = {}
+
+    # Written out in one pass with an explicit stack, into pieces joined once:
+    # a word can be longer than the interpreter's recursion limit, and
+    # building each node's pattern from its children's would copy a long
+    # unbranched word once per byte.
+    pieces: list[bytes] = []
+    stack: list[dict | bytes] = [trie]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, bytes):
+            pieces.append(item)
+            continue
+        branches = sorted((byte, child) for byte, child in item.items() if byte)
+        if not branches:
+            continue
+        ends_here = b"" in item
+        if len(branches) == 1 and not ends_here:
+            byte, child = branches[0]
+            pieces.append(re.escape(byte))
+            stack.append(child)
+            continue
+        stack.append(b")?" if ends_here else b")")
+        for i, (byte, child) in enumerate(reversed(branches)):
+            stack.append(child)
+            stack.append(re.escape(byte))
+            if i < len(branches) - 1:
+                stack.append(b"|")
+        pieces.append(b"(?:")
+    return b"".join(pieces)
+
+
+def _compile_any_of(words: Iterable[bytes]) -> "re.Pattern[bytes]":
+    """`_any_of(words)` compiled, or the flat alternation where it cannot be.
+
+    The factored pattern nests one group per place the words branch along a
+    shared prefix, and the regex parser recurses per group: about 300 levels
+    raise RecursionError. No real tokenizer comes near that, but the flat
+    pattern has no such limit, so it is the fallback.
+    """
+    words = list(words)
+    try:
+        return re.compile(_any_of(words))
+    except (RecursionError, re.error):
+        logger.warning(
+            "Prefix token cache: the boundaries nest too deeply to factor; "
+            "searching for them will be slower"
+        )
+        return re.compile(b"|".join(map(re.escape, words)))
+
+
 class PrefixTokenCache:
     """Tokenizes a prompt after the longest prefix `store` holds ids for.
 
@@ -649,7 +714,7 @@ class PrefixTokenCache:
             self._ids_of[content.encode()] = tid
         # One pass for any number of boundaries; unsafe_reason rules out two
         # that could match at one place, so the order does not matter.
-        self._pattern = re.compile(b"|".join(map(re.escape, self._ids_of)))
+        self._pattern = _compile_any_of(self._ids_of)
         self._boundary_ids = np.array(
             sorted(set(self._ids_of.values())), dtype=np.uint32
         )
