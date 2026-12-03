@@ -300,3 +300,50 @@ def test_fp8kv_split_prefill(monkeypatch, scenario, block_size):
         if ctx == 0:
             # No fp8 keys at all: bf16 accuracy against the all-bf16 result.
             assert err_on_bf16 < 1e-2, (scenario, i, err_on_bf16)
+
+
+@pytest.mark.skipif(
+    not current_platform.has_device_capability(80),
+    reason="FlashInfer fa2 prefill needs SM80+",
+)
+@pytest.mark.parametrize("case", ["bf16_kv_cache", "sliding_window"])
+def test_fp8kv_split_prefill_ignored_when_unsupported(monkeypatch, case):
+    """With the flag set where the split cannot apply, the builder logs a
+    warning and keeps the regular path instead of failing."""
+    monkeypatch.setenv("VLLM_FLASHINFER_FP8KV_SPLIT_PREFILL", "1")
+    vllm_config = create_vllm_config(
+        max_model_len=1024,
+        dtype=torch.bfloat16,
+        block_size=16,
+        num_gpu_blocks=64,
+        hf_config_override={
+            "num_attention_heads": NUM_Q_HEADS,
+            "num_key_value_heads": NUM_KV_HEADS,
+            "head_dim": HEAD_SIZE,
+        },
+    )
+    model_config = vllm_config.model_config
+    model_config.model_arch_config = model_config.get_model_arch_config()
+    vllm_config.cache_config.cache_dtype = "auto" if case == "bf16_kv_cache" else "fp8"
+    layout = FlashInferBackend.supported_kv_cache_layouts()[0]
+    vllm_config.cache_config.kv_cache_layout = layout.name
+    kv_cache_spec = create_standard_kv_cache_spec(vllm_config)
+    params = {
+        "layer.0": PerLayerParameters(
+            window_left=127 if case == "sliding_window" else -1,
+            logits_soft_cap=None,
+            sm_scale=HEAD_SIZE**-0.5,
+            has_sinks=False,
+        )
+    }
+    with (
+        unittest.mock.patch(
+            "vllm.v1.attention.backends.flashinfer.get_per_layer_parameters",
+            lambda *args, **kwargs: params,
+        ),
+        set_current_vllm_config(vllm_config),
+    ):
+        builder = FlashInferMetadataBuilder(
+            kv_cache_spec, ["layer.0"], vllm_config, torch.device("cuda:0")
+        )
+    assert not builder.use_fp8kv_split_prefill

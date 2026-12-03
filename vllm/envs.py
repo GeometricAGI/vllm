@@ -2002,7 +2002,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (ragged, causal) and earlier chunks against the fp8 cache (paged),
     # merged by log-sum-exp. fa2's fp8-KV prefill runs well below its bf16
     # rate, and new tokens skip the fp8 round trip. Not for DCP, sinks or
-    # sliding windows; decode is unchanged.
+    # sliding windows; decode is unchanged. Off by default. See
+    # docs/features/quantization/quantized_kvcache.md.
     "VLLM_FLASHINFER_FP8KV_SPLIT_PREFILL": lambda: bool(
         int(os.getenv("VLLM_FLASHINFER_FP8KV_SPLIT_PREFILL", "0"))
     ),
