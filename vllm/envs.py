@@ -135,6 +135,7 @@ if TYPE_CHECKING:
     VLLM_ENABLE_FLA_PACKED_RECURRENT_DECODE: bool = True
     VLLM_GDN_DECODE_KERNEL: Literal["cuda", "triton"] = "cuda"
     VLLM_GDN_DEFERRED_STATE_COMMIT: bool = False
+    VLLM_GDN_DEFERRED_COMPACT_STATE: bool = True
     VLLM_DISABLE_PYNCCL: bool = False
     VLLM_USE_OINK_OPS: bool = False
     VLLM_MXFP4_EMULATION_DEQUANT_AT_LOAD: bool = False
@@ -1311,6 +1312,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # docs/features/speculative_decoding/mtp.md.
     "VLLM_GDN_DEFERRED_STATE_COMMIT": lambda: bool(
         int(os.getenv("VLLM_GDN_DEFERRED_STATE_COMMIT", "0"))
+    ),
+    # With VLLM_GDN_DEFERRED_STATE_COMMIT=1: keep two recurrent-state blocks per
+    # request (the committed state and the drafts' inputs) instead of one per
+    # verify position, since deferred commit reads and writes only those two.
+    # Frees num_speculative_tokens - 1 state blocks per running request in every
+    # GDN layer group, so more requests fit in the KV cache. On by default
+    # whenever deferred commit is on; set to 0 to keep one block per position.
+    "VLLM_GDN_DEFERRED_COMPACT_STATE": lambda: bool(
+        int(os.getenv("VLLM_GDN_DEFERRED_COMPACT_STATE", "1"))
     ),
     # Disable pynccl (using torch.distributed instead)
     "VLLM_DISABLE_PYNCCL": lambda: (

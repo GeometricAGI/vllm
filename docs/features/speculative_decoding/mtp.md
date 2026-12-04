@@ -110,6 +110,18 @@ Where it helps: GPUs where the state writes are the bottleneck. On an RTX PRO
 on 16:1. On B300 (sm_100) and H200 (sm_90) it is bit-exact but gives no
 meaningful gain (0–2%), so leave it off there. It is off by default.
 
+Deferred commit also needs less KV cache memory. Without it, each running
+request reserves one recurrent-state block per verify position in every GDN
+layer group (`num_speculative_tokens + 1` blocks). Deferred commit reads and
+writes only two of them, the committed state and the drafts' inputs, so it
+reserves just those two; the other positions point at the null block. This is
+on whenever deferred commit is on (`VLLM_GDN_DEFERRED_COMPACT_STATE=0` restores
+one block per position). On the RTX PRO 6000 with Qwen3.8-27B, MTP 3 and an
+FP8 KV cache it raised the KV cache from 1.12M to 1.36M tokens and maximum
+concurrency at 32K context from 34.3 to 41.6 requests, and throughput rose
+11–18% on 1K-in/1K-out traffic at 96–128 concurrent requests and 3–4% on 16:1
+traffic at 64–80.
+
 ## Notes
 
 - MTP only works for model families that support MTP in vLLM.

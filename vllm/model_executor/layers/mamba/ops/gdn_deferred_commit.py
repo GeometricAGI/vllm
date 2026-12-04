@@ -9,6 +9,11 @@ first verify token (always accepted), into ``slot[0]``; the drafts' inputs go to
 layout, including steps that take the Triton spec-decode path, which
 :func:`materialize` prepares and :func:`save_drafts` closes.
 
+Since only ``slot[0]`` and ``slot[1]`` are used, deferred commit allocates just
+those two state blocks per request by default (``VLLM_GDN_DEFERRED_COMPACT_STATE``,
+set it to 0 for one block per position); the other columns of a row are the null
+block, which the kernels and the Triton path neither read nor write.
+
 The kernels' CUDA source is in ``gdn_deferred_commit_cuda.py`` and is compiled on
 first use with ``torch.utils.cpp_extension.load_inline`` (cached in
 ``VLLM_GDN_DEFERRED_COMMIT_BUILD_DIR``, default ``~/.cache/vllm/gdn_deferred_commit``),
@@ -111,9 +116,15 @@ def materialize(
     state_indices: torch.Tensor,
     num_accepted_tokens: torch.Tensor,
     state: torch.Tensor,
+    in_place: bool = False,
 ) -> None:
-    """Write the last accepted state into ``slot[accepted - 1]`` for the Triton path."""
-    _ext().materialize(state_indices, num_accepted_tokens, state)
+    """Write the last accepted state where the Triton path reads it.
+
+    Into ``slot[accepted - 1]``, or with ``in_place`` back into ``slot[0]`` for
+    the compact layout (``VLLM_GDN_DEFERRED_COMPACT_STATE``), whose rows keep only
+    ``slot[0]`` and ``slot[1]``; the Triton path then reads ``slot[0]``.
+    """
+    _ext().materialize(state_indices, num_accepted_tokens, state, in_place)
 
 
 def save_drafts(
