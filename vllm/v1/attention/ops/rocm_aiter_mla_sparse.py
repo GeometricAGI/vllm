@@ -15,6 +15,11 @@ from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CUDAGraphMode, get_current_vllm_config
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
+from vllm.model_executor.kernels.attention.dsa.candidate_blocks import (
+    MASK_GRID_COLS,
+    MASK_TILE,
+    apply_candidate_mask_strided,
+)
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import LayerNameType, direct_register_custom_op
@@ -1053,60 +1058,10 @@ def rocm_fp8_mqa_logits(
         return fp8_mqa_logits_torch(q, kv, weights, cu_seqlen_ks, cu_seqlen_ke)
 
 
-# Programs along the column axis of the decode mask grid. The shared kernel in
-# model_executor/kernels/attention/dsa/candidate_blocks.py launches one program
-# per 1024-column tile, which is 1024 of them per row at max_model_len 1048576
-# with only the first few doing work. This is a fixed count that strides
-# instead, measured on gfx950; it is not a portable choice, which is why this
-# variant lives here rather than replacing the shared one.
-_MASK_GRID_COLS = 128
-# Columns each program handles per iteration. Work stops at the tile boundary
-# containing a row's end rather than at the end itself; the overshoot is
-# masked the same way the shared kernel masks it, so it costs a tile and
-# changes nothing.
-_MASK_TILE = 1024
-
-
-@triton.jit(do_not_specialize=["width", "nblocks"])
-def _mask_candidates_strided_kernel(
-    logits,
-    starts,
-    ends,
-    flags,
-    stride_row,
-    stride_col,
-    stride_start,
-    stride_end,
-    width,
-    nblocks,
-    BLOCK_SIZE: tl.constexpr,
-    HAS_STARTS: tl.constexpr,
-    ROW_REPEAT: tl.constexpr,
-    TILE: tl.constexpr,
-):
-    row = tl.program_id(0).to(tl.int64)
-    start = tl.load(starts + row // ROW_REPEAT * stride_start) if HAS_STARTS else 0
-    end = tl.load(ends + row // ROW_REPEAT * stride_end)
-    edge = tl.load(flags + row * (nblocks + 1) + nblocks)
-    step = tl.num_programs(1) * TILE
-    tile_start = tl.program_id(1) * TILE
-    # The shared kernel also sanitizes columns at or past `end`. Nothing reads
-    # them: top_k_per_row_decode bounds its scan by the same row ends passed
-    # here, and persistent_topk/cooperative_topk clamp by the same lengths.
-    # Stopping at `end` is what makes the cost track the live context rather
-    # than max_model_len.
-    while tile_start < end:
-        cols = tile_start + tl.arange(0, TILE)
-        valid = (cols >= start) & (cols < end) & (cols < width)
-        block = (cols - start) // BLOCK_SIZE
-        keep = tl.load(flags + row * (nblocks + 1) + block, valid, other=0)
-        keep = (keep != 0) | ((cols == width - 1) & (edge != 0))
-        tl.store(
-            logits + row * stride_row + cols * stride_col,
-            -float("inf"),
-            (cols < width) & ~(valid & keep),
-        )
-        tile_start += step
+# The strided decode mask is shared with CUDA; the fused variant below stays
+# here because it relies on gfx9 global-store waits.
+_MASK_GRID_COLS = MASK_GRID_COLS
+_MASK_TILE = MASK_TILE
 
 
 @triton.jit
@@ -1144,8 +1099,9 @@ def _mask_candidates_fused_kernel(
     end = tl.minimum(tl.load(ends + row // ROW_REPEAT * stride_end), width)
     pid = tl.program_id(1)
     num_progs = tl.num_programs(1)
-    # As in _mask_candidates_strided_kernel, nothing at or past `end` is
-    # written; here the stores stop at `end` itself, not its tile boundary.
+    # As in the shared strided kernel (candidate_blocks.py), nothing at or past
+    # `end` is written; here the stores stop at `end` itself, not its tile
+    # boundary.
     if HAS_STARTS:
         head_end = tl.minimum(start, end)
         head = pid * TILE
@@ -1236,10 +1192,6 @@ def _apply_candidate_mask_strided(
     programs themselves, each over only its own live tiles, so the whole mask
     is a single launch and the flags past each row's end are never cleared.
     """
-    from vllm.model_executor.kernels.attention.dsa.candidate_blocks import (
-        _candidate_flags_kernel,
-    )
-
     rows, width = logits.shape
     if not rows or not width:
         return
@@ -1278,34 +1230,8 @@ def _apply_candidate_mask_strided(
         )
         return
 
-    flags = torch.empty((rows, nblocks + 1), device=logits.device, dtype=torch.uint8)
-    _candidate_flags_kernel[(rows,)](
-        candidate_blocks,
-        row_ks,
-        flags,
-        *candidate_blocks.stride(),
-        start_stride,
-        width,
-        nblocks,
-        block_size,
-        candidate_blocks.shape[1],
-        row_ks is not None,
-        row_repeat,
-    )
-    _mask_candidates_strided_kernel[(rows, grid_cols)](
-        logits,
-        row_ks,
-        row_ke,
-        flags,
-        *logits.stride(),
-        start_stride,
-        row_ke.stride(0),
-        width,
-        nblocks,
-        block_size,
-        row_ks is not None,
-        row_repeat,
-        tile,
+    apply_candidate_mask_strided(
+        logits, row_ks, row_ke, candidate_blocks, block_size, row_repeat
     )
 
 
