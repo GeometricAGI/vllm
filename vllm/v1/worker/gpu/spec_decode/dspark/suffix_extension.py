@@ -1,0 +1,293 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""DSpark drafts extended by copying from each request's own token history.
+
+The draft model proposes its trained block. Then, for every request whose latest
+tokens recur earlier in its own prompt or output with at least
+``dspark_suffix_min_match`` tokens matching, and whose block is exactly what
+followed that earlier occurrence, the drafts continue with what followed it, up
+to ``num_speculative_tokens`` in all. Matching reads only the request's own
+tokens and keeps nothing between steps or requests.
+
+The block keeps DSpark's draft logits and confidences. The slots after it get
+one-hot draft logits, so probabilistic rejection sampling stays exact, and the
+configured confidence where copied or zero where filler, for adaptive
+verification to trim them.
+"""
+
+from typing import Any
+
+import torch
+
+from vllm.config import VllmConfig
+from vllm.triton_utils import tl, triton
+from vllm.v1.worker.gpu.dp_utils import DPSyncState
+from vllm.v1.worker.gpu.input_batch import InputBatch
+from vllm.v1.worker.gpu.spec_decode.dspark.config import dspark_block_size
+from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
+from vllm.v1.worker.gpu.spec_decode.suffix.speculator import (
+    _suffix_local_scan_kernel,
+)
+from vllm.v1.worker.gpu.states import RequestState
+
+_DEFAULT_CONFIDENCE = 0.9
+# Longest match the scan measures; longer matches only break ties.
+_MIN_SCAN_DEPTH = 24
+_ONE_HOT_BLOCK = 4096
+
+
+@triton.jit
+def _extend_drafts_kernel(
+    token_ids_ptr,  # *int32  [max_num_reqs, token_ids_stride]
+    token_ids_stride,
+    idx_mapping_ptr,  # *int32  [B]
+    total_len_ptr,  # *int32  [max_num_reqs]
+    num_sampled_ptr,  # *int32  [B]
+    scratch_ptr,  # *int64  [B, scratch_stride]
+    scratch_stride,
+    num_blocks,
+    Lp1,
+    draft_tokens_ptr,  # *int64  [B, K], DSpark's block in the first BLOCK_W
+    draft_tokens_stride,
+    conf_ptr,  # *fp32  [B, K], DSpark's block in the first BLOCK_W
+    conf_stride,
+    one_hot_ptr,  # *int8  [B, K] (output)
+    min_match,
+    confidence,
+    BLOCK_W: tl.constexpr,
+    K: tl.constexpr,
+    K_PO2: tl.constexpr,
+    NB_PO2: tl.constexpr,
+):
+    b = tl.program_id(0).to(tl.int64)
+    req = tl.load(idx_mapping_ptr + b).to(tl.int64)
+    seq_len = tl.load(total_len_ptr + req).to(tl.int64)
+    num_sampled = tl.load(num_sampled_ptr + b)
+    row = token_ids_ptr + req * token_ids_stride
+
+    nb = tl.arange(0, NB_PO2).to(tl.int64)
+    score = tl.max(
+        tl.load(scratch_ptr + b * scratch_stride + nb, mask=nb < num_blocks, other=0),
+        axis=0,
+    )
+    match_len = score // Lp1
+    match_end = score - match_len * Lp1
+    num_copies = tl.minimum(seq_len - match_end, K)
+    may_extend = (match_len >= min_match) & (num_sampled > 0) & (num_copies > BLOCK_W)
+
+    k = tl.arange(0, K_PO2).to(tl.int64)
+    k_mask = k < K
+    in_block = k < BLOCK_W
+    tok_row = draft_tokens_ptr + b * draft_tokens_stride
+    conf_row = conf_ptr + b * conf_stride
+    dspark_tok = tl.load(tok_row + k, mask=in_block, other=0)
+    dspark_conf = tl.load(conf_row + k, mask=in_block, other=0.0)
+    filler = tl.load(tok_row + BLOCK_W - 1)
+    copied = tl.load(
+        row + match_end + k, mask=may_extend & (k < num_copies), other=-1
+    ).to(tl.int64)
+    # Extend only a block that the copy reproduces: the block stays DSpark's
+    # own samples, and the copy only adds the positions after it.
+    agrees = tl.sum((in_block & (copied != dspark_tok)).to(tl.int32), axis=0) == 0
+    extend = may_extend & agrees
+    is_copy = extend & (k >= BLOCK_W) & (k < num_copies)
+
+    tok = tl.where(in_block, dspark_tok, tl.where(is_copy, copied, filler))
+    conf = tl.where(in_block, dspark_conf, tl.where(is_copy, confidence, 0.0))
+    # Every slot not holding DSpark's own sample.
+    one_hot = k >= BLOCK_W
+    tl.store(tok_row + k, tok, mask=k_mask)
+    tl.store(conf_row + k, conf, mask=k_mask)
+    tl.store(one_hot_ptr + b * K + k, one_hot.to(tl.int8), mask=k_mask)
+
+
+@triton.jit
+def _one_hot_draft_logits_kernel(
+    cache_ptr,  # [max_num_reqs, K, vocab_size]
+    cache_stride_0,
+    cache_stride_1,
+    idx_mapping_ptr,  # *int32  [B]
+    one_hot_ptr,  # *int8  [B, K]
+    draft_tokens_ptr,  # *int64  [B, K]
+    draft_tokens_stride,
+    vocab_size,
+    K: tl.constexpr,
+    BLOCK_V: tl.constexpr,
+):
+    b = tl.program_id(0).to(tl.int64)
+    k = tl.program_id(1).to(tl.int64)
+    if tl.load(one_hot_ptr + b * K + k) == 0:
+        return
+    req = tl.load(idx_mapping_ptr + b).to(tl.int64)
+    token = tl.load(draft_tokens_ptr + b * draft_tokens_stride + k)
+    cols = tl.program_id(2).to(tl.int64) * BLOCK_V + tl.arange(0, BLOCK_V)
+    values = tl.where(cols == token, 0.0, float("-inf"))
+    tl.store(
+        cache_ptr + req * cache_stride_0 + k * cache_stride_1 + cols,
+        values.to(cache_ptr.dtype.element_ty),
+        mask=cols < vocab_size,
+    )
+
+
+class DSparkSuffixSpeculator(DSparkSpeculator):
+    _speculator_name = "DSpark"
+
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        device: torch.device,
+        req_states: RequestState,
+    ):
+        super().__init__(vllm_config, device)
+        spec = self.speculative_config
+        assert spec.dspark_suffix_min_match is not None
+        self.req_states = req_states
+        self.min_match = spec.dspark_suffix_min_match
+        self.confidence = (
+            spec.dspark_suffix_confidence
+            if spec.dspark_suffix_confidence is not None
+            else _DEFAULT_CONFIDENCE
+        )
+        self.max_depth = max(self.min_match, _MIN_SCAN_DEPTH)
+        max_model_len = self.max_model_len
+        self.scan_block = 256 if max_model_len >= 1024 else 128
+        self.num_scan_blocks = triton.cdiv(max_model_len, self.scan_block)
+        self.scratch = torch.zeros(
+            (self.max_num_reqs, self.num_scan_blocks), dtype=torch.int64, device=device
+        )
+        self.one_hot = torch.zeros(
+            (self.max_num_reqs, self.num_output_steps), dtype=torch.int8, device=device
+        )
+        if self.draft_watermarker is not None:
+            raise ValueError("dspark_suffix_min_match does not support watermarking.")
+
+    def _num_draft_model_steps(self) -> int:
+        block_size = dspark_block_size(self.speculative_config)
+        assert block_size is not None and block_size < self.num_output_steps
+        return block_size
+
+    def load_model(self, target_model: torch.nn.Module) -> None:
+        super().load_model(target_model)
+        if not self.use_confidence_head:
+            raise ValueError(
+                "dspark_suffix_min_match needs a DSpark draft with a confidence head."
+            )
+        if self.draft_logits is not None and self.draft_logits.row_mapping is not None:
+            raise ValueError(
+                "dspark_suffix_min_match does not support batch-sharded sampling."
+            )
+        if hasattr(self.model, "sample_sequential"):
+            raise ValueError(
+                "dspark_suffix_min_match does not support a fused Markov sampler."
+            )
+
+    @torch.inference_mode()
+    def propose(
+        self,
+        input_batch: InputBatch,
+        attn_metadata: dict[str, Any],
+        slot_mappings: dict[str, torch.Tensor],
+        last_hidden_states: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor] | None,
+        num_sampled: torch.Tensor,
+        num_rejected: torch.Tensor,
+        last_sampled: torch.Tensor,
+        next_prefill_tokens: torch.Tensor,
+        temperature: torch.Tensor,
+        seeds: torch.Tensor,
+        dp_sync_state: DPSyncState | None = None,
+        dummy_run: bool = False,
+        skip_attn_for_dummy_run: bool = False,
+        mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
+        is_profile: bool = False,
+        num_speculative_tokens: int | None = None,
+    ) -> torch.Tensor:
+        drafts = super().propose(
+            input_batch,
+            attn_metadata,
+            slot_mappings,
+            last_hidden_states,
+            aux_hidden_states,
+            num_sampled,
+            num_rejected,
+            last_sampled,
+            next_prefill_tokens,
+            temperature,
+            seeds,
+            dp_sync_state=dp_sync_state,
+            dummy_run=dummy_run,
+            skip_attn_for_dummy_run=skip_attn_for_dummy_run,
+            mm_inputs=mm_inputs,
+            is_profile=is_profile,
+            num_speculative_tokens=num_speculative_tokens,
+        )
+        if dummy_run or num_speculative_tokens == 0:
+            return drafts
+        self.extend_drafts(input_batch.num_reqs, input_batch.idx_mapping, num_sampled)
+        return drafts
+
+    def extend_drafts(
+        self, num_reqs: int, idx_mapping: torch.Tensor, num_sampled: torch.Tensor
+    ) -> None:
+        """Extend the first `num_reqs` rows of the batch-ordered drafts and
+        confidences past DSpark's block, and write one-hot draft logits for
+        every slot after it."""
+        token_ids = self.req_states.all_token_ids.gpu
+        total_len = self.req_states.total_len.gpu
+        lp1 = self.max_model_len + 1
+        num_steps = self.num_output_steps
+        _suffix_local_scan_kernel[(num_reqs, self.num_scan_blocks)](
+            token_ids,
+            token_ids.stride(0),
+            idx_mapping,
+            total_len,
+            num_sampled,
+            self.scratch,
+            self.scratch.stride(0),
+            lp1,
+            MAX_DEPTH=self.max_depth,
+            BLOCK=self.scan_block,
+            num_warps=4,
+        )
+        _extend_drafts_kernel[(num_reqs,)](
+            token_ids,
+            token_ids.stride(0),
+            idx_mapping,
+            total_len,
+            num_sampled,
+            self.scratch,
+            self.scratch.stride(0),
+            self.num_scan_blocks,
+            lp1,
+            self.draft_tokens,
+            self.draft_tokens.stride(0),
+            self.draft_token_confidence_probs,
+            self.draft_token_confidence_probs.stride(0),
+            self.one_hot,
+            self.min_match,
+            self.confidence,
+            BLOCK_W=self.num_speculative_steps,
+            K=num_steps,
+            K_PO2=triton.next_power_of_2(num_steps),
+            NB_PO2=triton.next_power_of_2(self.num_scan_blocks),
+            num_warps=4,
+        )
+        if self.draft_logits is None:
+            return
+        cache = self.draft_logits.values
+        vocab_size = cache.shape[-1]
+        _one_hot_draft_logits_kernel[
+            (num_reqs, num_steps, triton.cdiv(vocab_size, _ONE_HOT_BLOCK))
+        ](
+            cache,
+            cache.stride(0),
+            cache.stride(1),
+            idx_mapping,
+            self.one_hot,
+            self.draft_tokens,
+            self.draft_tokens.stride(0),
+            vocab_size,
+            K=num_steps,
+            BLOCK_V=_ONE_HOT_BLOCK,
+            num_warps=4,
+        )

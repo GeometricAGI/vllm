@@ -203,6 +203,15 @@ vllm serve <target-model> \
   }'
 ```
 
+#### DSpark suffix extension
+
+Lets a DSpark drafter propose more than its trained block: see [Extending DSpark drafts from the request's history](suffix.md#extending-dspark-drafts-from-the-requests-history).
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `dspark_suffix_min_match` | `integer >= 1` | `None` | Shortest suffix match that extends a request's drafts past the block. Setting it turns the extension on. |
+| `dspark_suffix_confidence` | `float` in `(0, 1)` | `0.9` | Acceptance estimate adaptive verification gives each copied draft. |
+
 ### Notes
 
 - `--speculative-config` expects a JSON object on the CLI. In YAML config
