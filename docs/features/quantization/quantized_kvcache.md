@@ -86,17 +86,30 @@ VLLM_FLASHINFER_FP8KV_SPLIT_PREFILL=1 vllm serve <model> \
 ```
 
 The split applies only with an fp8 KV cache, no decode context parallelism, no
-attention sinks, no sliding window, and an unquantized prefill query (on SM90
-and SM100 the prefill query is fp8, so the split stays off there). If any of
-these does not hold, vLLM logs a warning at startup and uses the regular path.
+attention sinks, no sliding window, no KV-sharing layers, `VLLM_BATCH_INVARIANT`
+unset, and an unquantized prefill query that FlashInfer's fa2 kernels serve. It
+stays off on SM90 (the prefill query is fp8 by default, and with an unquantized
+query the split would run on FA3, which is untested), on SM100 with the default
+fp8 prefill query, and wherever prefill is forced onto trtllm-gen (page size 128
+or more, or `--attention-config.use_trtllm_attention=1`). If any of these does
+not hold, vLLM logs a warning at startup and uses the regular path.
 
-It also changes the numerics slightly: new tokens no longer go through fp8, so
-a fresh prompt's attention matches a bfloat16 KV cache. Measured on an RTX PRO
-6000 with Qwen3.8-27B (W4A4, FP8 KV, MTP), it cut a 16,384-token prefill step's
-attention time by 18% on a mix of fresh and chunked prompts (37% for fresh
-prompts alone) and raised end-to-end throughput by 3.2% on traffic with
-16 input tokens per output token, with no measurable change on a 172-item
-reasoning suite over five rounds. It is off by default.
+It also changes the numerics, and makes them depend on load. With the split, a
+key or value is bfloat16 in the step that writes it and fp8 in every later step;
+the regular path reads every key and value as fp8. So the same prompt gives
+slightly different logits depending on how the scheduler chunked its prefill and
+on whether its prefix came from the prefix cache: a prompt prefilled in one step
+never sees its own keys as fp8, while the same prompt split over two steps, or
+behind a cached prefix, sees the earlier part as fp8. For this reason the split
+is off under `VLLM_BATCH_INVARIANT`. A fresh prompt prefilled in one step
+matches a bfloat16 KV cache.
+
+Measured on an RTX PRO 6000 with Qwen3.8-27B (W4A4, FP8 KV, MTP), it cut a
+16,384-token prefill step's attention time by 23% on a mix of fresh and chunked
+prompts (34% for fresh prompts alone) and raised end-to-end throughput by 3.2%
+on traffic with 16 input tokens per output token, with no measurable change on
+a 172-item reasoning suite over five rounds. These measurements ran with prefix
+caching off. It is off by default.
 
 ---
 

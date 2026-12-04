@@ -32,6 +32,7 @@ from vllm.config import (
     CUDAGraphMode,
     VllmConfig,
     get_current_vllm_config_or_none,
+    get_layers_from_vllm_config,
 )
 from vllm.config.cache import CacheDType
 from vllm.distributed.parallel_state import (
@@ -39,6 +40,7 @@ from vllm.distributed.parallel_state import (
     get_dcp_world_size_and_rank,
 )
 from vllm.logger import init_logger
+from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kFp8StaticTensorSym,
@@ -576,7 +578,12 @@ class Fp8KVSplitPrefillWrapper:
 
     New tokens see their keys and values unquantized here, while the regular
     path sees them after the fp8 round trip, so the split is closer to an
-    all-bf16 computation, not bit-identical to the regular path.
+    all-bf16 computation, not bit-identical to the regular path. It also makes
+    the numerics depend on load: a key is bf16 in the step that writes it and
+    fp8 in every later step, so the same prompt gives slightly different
+    results depending on how it was chunked and whether its prefix came from
+    the prefix cache. The builder keeps the split off under
+    ``VLLM_BATCH_INVARIANT`` for that reason.
     """
 
     def __init__(
@@ -1306,6 +1313,11 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         # against their own bf16 K/V, earlier chunks against the fp8 cache.
         self.use_fp8kv_split_prefill = False
         if envs.VLLM_FLASHINFER_FP8KV_SPLIT_PREFILL:
+            layers = get_layers_from_vllm_config(
+                vllm_config,
+                AttentionLayerBase,  # type: ignore[type-abstract]
+                layer_names,
+            )
             unsupported = [
                 reason
                 for reason, applies in (
@@ -1316,6 +1328,37 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                     (
                         "the prefill query is quantized",
                         self.q_data_type_prefill != self.model_config.dtype,
+                    ),
+                    # The split rounds a key to fp8 only after the step that
+                    # writes it, so outputs depend on chunking and prefix-cache
+                    # hits; its new-token pass also has no fixed split size.
+                    ("VLLM_BATCH_INVARIANT is set", envs.VLLM_BATCH_INVARIANT),
+                    (
+                        "a layer reads another layer's KV cache (KV sharing)",
+                        any(
+                            getattr(layer.impl, "kv_sharing_target_layer_name", None)
+                            is not None
+                            for layer in layers.values()
+                        ),
+                    ),
+                    # FlashInfer's "auto" backend picks FA3 for the split's
+                    # wrappers on SM90, where the split has not been tested.
+                    (
+                        "SM90 would run it on FA3, which is untested",
+                        current_platform.is_device_capability(90),
+                    ),
+                    # Prefill is forced onto trtllm-gen (page size >= 128 or
+                    # --attention-config.use_trtllm_attention=1), which never
+                    # takes the split.
+                    (
+                        "prefill runs on trtllm-gen",
+                        can_use_trtllm_attention(
+                            self.num_qo_heads, self.num_kv_heads, is_prefill=True
+                        )
+                        and (
+                            self.page_size >= 128
+                            or force_use_trtllm_attention() is True
+                        ),
                     ),
                 )
                 if applies
@@ -2722,6 +2765,16 @@ class FlashInferImpl(AttentionImpl):
                             "KV-sharing layers; unset it for this model."
                         )
                     assert prefill_query.dtype == key.dtype == value.dtype
+                    planned = [prefill_wrapper._new_tokens]
+                    if prefill_wrapper.has_context:
+                        planned.append(prefill_wrapper._context)
+                    for w in planned:
+                        assert w._window_left == self.window_left
+                        assert w._logits_soft_cap == (self.logits_soft_cap or 0.0)
+                        assert w._sm_scale == self.scale
+                    assert prefill_wrapper._new_tokens._causal
+                    if prefill_wrapper.has_context:
+                        assert not prefill_wrapper._context._causal
                     prefill_wrapper.run(
                         layer,
                         prefill_query,

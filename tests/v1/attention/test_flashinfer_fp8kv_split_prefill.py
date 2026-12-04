@@ -19,6 +19,9 @@ the flag on and off.
 
 The layer is a real ``Attention`` registered under its prefix, so the builder
 discovers its parameters (sliding window, sinks, scale) the way a model does.
+``test_fp8kv_split_prefill_builder_reuse`` runs a sequence of batches through
+one builder per flag value, as a serving engine does, so state left in the
+builder's persistent buffers by one step would show up in the next.
 
 Where the split applies: fa2 prefill with a model-dtype query, which is every
 SM80+ device except SM90 and the SM10x family. There the prefill query is fp8
@@ -144,9 +147,12 @@ def _make_config(max_model_len, block_size, num_gpu_blocks, cache_dtype):
     return vllm_config, layout
 
 
-def _make_layer(vllm_config, device, sliding_window=None):
-    """A real Attention layer, registered under LAYER in the config's forward
-    context, which is where the metadata builder looks its parameters up."""
+def _make_layer(
+    vllm_config, device, sliding_window=None, prefix=LAYER, kv_sharing_target=None
+):
+    """A real Attention layer, registered under ``prefix`` in the config's
+    forward context, which is where the metadata builder looks its parameters
+    up."""
     with (
         set_current_vllm_config(vllm_config),
         set_default_torch_dtype(torch.bfloat16),
@@ -158,40 +164,33 @@ def _make_layer(vllm_config, device, sliding_window=None):
             num_kv_heads=NUM_KV_HEADS,
             cache_config=vllm_config.cache_config,
             per_layer_sliding_window=sliding_window,
-            prefix=LAYER,
+            prefix=prefix,
+            kv_sharing_target_layer_name=kv_sharing_target,
         )
     assert isinstance(layer.impl, FlashInferImpl)
-    assert vllm_config.compilation_config.static_forward_context[LAYER] is layer
+    assert vllm_config.compilation_config.static_forward_context[prefix] is layer
+    if kv_sharing_target is not None:
+        return layer.to(device), None
     kv_cache_spec = layer.get_kv_cache_spec(vllm_config)
     assert kv_cache_spec is not None
     return layer.to(device), kv_cache_spec
 
 
-def _run(
-    monkeypatch,
-    split: bool,
-    vllm_config,
-    layer,
-    kv_cache_spec,
-    cam,
-    q,
-    k,
-    v,
-    kv_cache,
-    layout,
-):
+def _make_builder(monkeypatch, split: bool, vllm_config, kv_cache_spec, device):
     monkeypatch.setenv("VLLM_FLASHINFER_FP8KV_SPLIT_PREFILL", "1" if split else "0")
     with set_current_vllm_config(vllm_config):
-        builder = FlashInferMetadataBuilder(
-            kv_cache_spec, [LAYER], vllm_config, q.device
-        )
+        return FlashInferMetadataBuilder(kv_cache_spec, [LAYER], vllm_config, device)
+
+
+def _run(builder, vllm_config, layer, cam, q, k, v, kv_cache, layout):
+    with set_current_vllm_config(vllm_config):
         metadata = builder.build(common_prefix_len=0, common_attn_metadata=cam)
     # A fresh copy in the physical layout the backend reads.
     kv_cache = _clone_kv_cache_in_layout(kv_cache, layout)
     layer.impl.do_kv_cache_update(layer, k, v, kv_cache, metadata.slot_mapping)
     output = torch.full_like(q, float("nan"))
     layer.impl.forward(layer, q, k, v, kv_cache, metadata, output=output)
-    return output, builder, metadata
+    return output, metadata
 
 
 def _scenario_params():
@@ -205,34 +204,21 @@ def _scenario_params():
         yield pytest.param(name, marks=marks)
 
 
-@pytest.mark.skipif(
-    not SPLIT_APPLIES,
-    reason="the split needs fa2 prefill with a model-dtype query: SM80+, "
-    "not SM90 or SM10x (fp8 query there)",
-)
-@pytest.mark.parametrize("block_size", [16, 64])
-@pytest.mark.parametrize("scenario", list(_scenario_params()))
-def test_fp8kv_split_prefill(dist_init, monkeypatch, scenario, block_size):
-    set_random_seed(0)
+def _scenario_sizes(scenario, block_size):
+    decodes, prefills = SCENARIOS[scenario]
+    seq_lens = [c + n for c, n in decodes + prefills]
+    return max(seq_lens), sum(cdiv(sl, block_size) for sl in seq_lens)
+
+
+def _make_batch(scenario, block_size, vllm_config, layout, device):
+    """q/k/v, a prepopulated fp8 KV cache, the batch metadata and the float32
+    references for one scenario."""
     decodes, prefills = SCENARIOS[scenario]
     reqs = decodes + prefills
     seq_lens = [c + n for c, n in reqs]
     query_lens = [n for _, n in reqs]
     batch_spec = BatchSpec(seq_lens=seq_lens, query_lens=query_lens, name=scenario)
-    device = torch.device("cuda:0")
     dtype = torch.bfloat16
-
-    vllm_config, layout = _make_config(
-        max_model_len=max(seq_lens),
-        block_size=block_size,
-        num_gpu_blocks=sum(cdiv(s, block_size) for s in seq_lens) + 8,
-        cache_dtype="fp8",
-    )
-    if decodes:
-        vllm_config.speculative_config = SpeculativeConfig(
-            method="ngram", num_speculative_tokens=3
-        )
-    layer, kv_cache_spec = _make_layer(vllm_config, device)
 
     # q/k/v as strided views of one fused projection, as a model hands them.
     num_tokens = sum(query_lens)
@@ -276,10 +262,21 @@ def test_fp8kv_split_prefill(dist_init, monkeypatch, scenario, block_size):
         randomize_blocks=True,
         kv_cache_dtype="fp8",
     )
+    return cam, q, k, v, kv_cache, refs
 
-    run_args = (vllm_config, layer, kv_cache_spec, cam, q, k, v, kv_cache, layout)
-    out_off, builder_off, md_off = _run(monkeypatch, False, *run_args)
-    out_on, builder_on, md_on = _run(monkeypatch, True, *run_args)
+
+def _run_and_check(
+    scenario, block_size, vllm_config, layer, layout, builder_off, builder_on, device
+):
+    """Run one scenario through both builders and check the outputs."""
+    decodes, prefills = SCENARIOS[scenario]
+    reqs = decodes + prefills
+    cam, q, k, v, kv_cache, refs = _make_batch(
+        scenario, block_size, vllm_config, layout, device
+    )
+    run_args = (vllm_config, layer, cam, q, k, v, kv_cache, layout)
+    out_off, md_off = _run(builder_off, *run_args)
+    out_on, md_on = _run(builder_on, *run_args)
 
     for b in (builder_off, builder_on):
         assert (b.num_qo_heads, b.num_kv_heads, b.head_dim) == (
@@ -346,6 +343,82 @@ def test_fp8kv_split_prefill(dist_init, monkeypatch, scenario, block_size):
             assert err_on_bf16 < 1e-2, (scenario, i, err_on_bf16)
 
 
+SPLIT_SKIP = pytest.mark.skipif(
+    not SPLIT_APPLIES,
+    reason="the split needs fa2 prefill with a model-dtype query: SM80+, "
+    "not SM90 or SM10x (fp8 query there)",
+)
+
+
+@SPLIT_SKIP
+@pytest.mark.parametrize("block_size", [16, 64])
+@pytest.mark.parametrize("scenario", list(_scenario_params()))
+def test_fp8kv_split_prefill(dist_init, monkeypatch, scenario, block_size):
+    set_random_seed(0)
+    device = torch.device("cuda:0")
+    max_len, num_blocks = _scenario_sizes(scenario, block_size)
+    vllm_config, layout = _make_config(
+        max_model_len=max_len,
+        block_size=block_size,
+        num_gpu_blocks=num_blocks + 8,
+        cache_dtype="fp8",
+    )
+    if SCENARIOS[scenario][0]:
+        vllm_config.speculative_config = SpeculativeConfig(
+            method="ngram", num_speculative_tokens=3
+        )
+    layer, kv_cache_spec = _make_layer(vllm_config, device)
+    builder_off = _make_builder(monkeypatch, False, vllm_config, kv_cache_spec, device)
+    builder_on = _make_builder(monkeypatch, True, vllm_config, kv_cache_spec, device)
+    _run_and_check(
+        scenario, block_size, vllm_config, layer, layout, builder_off, builder_on, device
+    )
+
+
+# Prefill-only batches in an order that grows and shrinks the context range, so
+# a step that reuses page-table entries or context offsets left by the step
+# before it would read the wrong pages.
+REUSE_SEQUENCE = [
+    "mixed",
+    "fresh",
+    "chunked_with_prefix",
+    "fresh_then_context",
+    "page_aligned_prefix",
+    "mixed",
+    "fresh",
+    "fresh_then_context",
+]
+
+
+@SPLIT_SKIP
+@pytest.mark.parametrize("block_size", [16, 64])
+def test_fp8kv_split_prefill_builder_reuse(dist_init, monkeypatch, block_size):
+    """One builder per flag value serves every step, as in a serving engine."""
+    set_random_seed(0)
+    device = torch.device("cuda:0")
+    sizes = [_scenario_sizes(name, block_size) for name in REUSE_SEQUENCE]
+    vllm_config, layout = _make_config(
+        max_model_len=max(m for m, _ in sizes),
+        block_size=block_size,
+        num_gpu_blocks=max(n for _, n in sizes) + 8,
+        cache_dtype="fp8",
+    )
+    layer, kv_cache_spec = _make_layer(vllm_config, device)
+    builder_off = _make_builder(monkeypatch, False, vllm_config, kv_cache_spec, device)
+    builder_on = _make_builder(monkeypatch, True, vllm_config, kv_cache_spec, device)
+    for scenario in REUSE_SEQUENCE:
+        _run_and_check(
+            scenario,
+            block_size,
+            vllm_config,
+            layer,
+            layout,
+            builder_off,
+            builder_on,
+            device,
+        )
+
+
 @pytest.mark.skipif(
     not current_platform.has_device_capability(80),
     reason="FlashInfer prefill needs SM80+",
@@ -355,6 +428,8 @@ def test_fp8kv_split_prefill(dist_init, monkeypatch, scenario, block_size):
     [
         "bf16_kv_cache",
         "sliding_window",
+        "batch_invariant",
+        "kv_sharing",
         pytest.param(
             "fp8_query",
             marks=pytest.mark.skipif(
@@ -362,12 +437,27 @@ def test_fp8kv_split_prefill(dist_init, monkeypatch, scenario, block_size):
                 reason="only SM90 and SM10x prefill with an fp8 query",
             ),
         ),
+        pytest.param(
+            "fa3_on_sm90",
+            marks=pytest.mark.skipif(
+                not current_platform.is_device_capability(90),
+                reason="SM90 only: an unquantized query would run the split on FA3",
+            ),
+        ),
+        pytest.param(
+            "trtllm_prefill",
+            marks=pytest.mark.skipif(
+                not current_platform.is_device_capability_family(100),
+                reason="SM10x only: prefill forced onto trtllm-gen",
+            ),
+        ),
     ],
 )
 def test_fp8kv_split_prefill_ignored_when_unsupported(dist_init, monkeypatch, case):
     """With the flag set where the split cannot apply, the builder logs a
-    warning and keeps the regular path instead of failing. The layer's sliding
-    window reaches the builder through layer discovery."""
+    warning at startup and keeps the regular path instead of failing (or, for
+    KV-sharing layers, failing at the first forward). The layer's sliding window
+    and KV-sharing target reach the builder through layer discovery."""
     monkeypatch.setenv("VLLM_FLASHINFER_FP8KV_SPLIT_PREFILL", "1")
     vllm_config, _ = _make_config(
         max_model_len=1024,
@@ -375,14 +465,29 @@ def test_fp8kv_split_prefill_ignored_when_unsupported(dist_init, monkeypatch, ca
         num_gpu_blocks=64,
         cache_dtype="auto" if case == "bf16_kv_cache" else "fp8",
     )
+    if case in ("fa3_on_sm90", "trtllm_prefill"):
+        vllm_config.attention_config.disable_flashinfer_q_quantization = True
+    if case == "trtllm_prefill":
+        vllm_config.attention_config.use_trtllm_attention = True
     device = torch.device("cuda:0")
     _, kv_cache_spec = _make_layer(
         vllm_config, device, sliding_window=128 if case == "sliding_window" else None
     )
+    layer_names = [LAYER]
+    if case == "kv_sharing":
+        shared = "model.layers.1.self_attn.attn"
+        _make_layer(vllm_config, device, prefix=shared, kv_sharing_target=LAYER)
+        layer_names.append(shared)
+    if case == "batch_invariant":
+        monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     with set_current_vllm_config(vllm_config):
-        builder = FlashInferMetadataBuilder(kv_cache_spec, [LAYER], vllm_config, device)
+        builder = FlashInferMetadataBuilder(
+            kv_cache_spec, layer_names, vllm_config, device
+        )
     if case == "sliding_window":
         assert builder.window_left == 127
     if case == "fp8_query":
         assert builder.q_data_type_prefill != vllm_config.model_config.dtype
+    if case in ("fa3_on_sm90", "trtllm_prefill"):
+        assert builder.q_data_type_prefill == vllm_config.model_config.dtype
     assert not builder.use_fp8kv_split_prefill
