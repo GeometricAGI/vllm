@@ -31,6 +31,9 @@ from vllm.model_executor.kernels.attention.dsa.candidate_blocks import (
     apply_candidate_mask as _apply_candidate_mask,
 )
 from vllm.model_executor.kernels.attention.dsa.candidate_blocks import (
+    apply_candidate_mask_strided as _apply_candidate_mask_strided,
+)
+from vllm.model_executor.kernels.attention.dsa.candidate_blocks import (
     select_candidate_blocks as _select_candidate_blocks,
 )
 from vllm.model_executor.kernels.attention.dsa.fused_mqa_topk import (
@@ -449,6 +452,19 @@ def _decode_chunk_ranges(
     return ranges
 
 
+def _decode_candidate_mask(topk_backend: str):
+    """The candidate mask for decode logits, which span max_model_len.
+
+    The strided mask stops at each row's end, which every auto-selected decode
+    top-k (cooperative, persistent, per_row) respects. DeepSelect is opt-in and,
+    on a row holding a NaN (dummy runs over uninitialized KV), can pick columns
+    past the end, so it keeps the shared mask that sanitizes the whole width.
+    """
+    if topk_backend == "deep_select":
+        return _apply_candidate_mask
+    return _apply_candidate_mask_strided
+
+
 def _varlen_decode_rows(
     q: torch.Tensor,
     q_scale: torch.Tensor | None,
@@ -508,7 +524,7 @@ def _varlen_decode_rows(
                 ),
             )
         else:
-            _apply_candidate_mask(
+            _decode_candidate_mask(topk_backend)(
                 logits, None, row_ends, candidates, candidate_block_size, 1
             )
     selector(
@@ -1279,7 +1295,7 @@ def sparse_attn_indexer(
                     ),
                 )
             else:
-                _apply_candidate_mask(
+                _decode_candidate_mask(topk_backend)(
                     logits,
                     None,
                     vis,

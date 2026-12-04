@@ -247,6 +247,7 @@ steps:
   - vllm/model_executor/layers/sparse_attn_indexer.py
   - vllm/model_executor/layers/indexer_topk.py
   - tests/model_executor/layers/test_mla_short_prefill_indexer.py
+  - tests/kernels/attention/test_candidate_mask_strided.py
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/kernels/test_fused_deepseek_v4_qnorm_rope_kv_insert.py
@@ -254,6 +255,8 @@ steps:
     - pytest -v -s tests/models/test_deepseek_v4_mega_moe.py
     # DeepSeek V4.1 sparse MQA logits (MXFP4 and FP8 indexer cache); SM100 only.
     - pytest -v -s tests/model_executor/layers/test_mla_short_prefill_indexer.py -k "sparse_mqa_logits or prefill_top_k_backend or bounds_nan_rows"
+    # Row-bounded decode candidate mask against the shared mask and each decode top-k.
+    - pytest -v -s tests/kernels/attention/test_candidate_mask_strided.py
   mirror:
     amd:
       automatic_shard: true
