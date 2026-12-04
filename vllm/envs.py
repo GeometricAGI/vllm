@@ -2011,9 +2011,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # one GPU: the step's new tokens against their own bf16 keys and values
     # (ragged, causal) and earlier chunks against the fp8 cache (paged),
     # merged by log-sum-exp. fa2's fp8-KV prefill runs well below its bf16
-    # rate, and new tokens skip the fp8 round trip. Not for DCP, sinks or
-    # sliding windows; decode is unchanged. Off by default. See
-    # docs/features/quantization/quantized_kvcache.md.
+    # rate, and new tokens skip the fp8 round trip, which makes outputs depend
+    # on chunking and prefix-cache hits. Not for DCP, sinks, sliding windows,
+    # KV sharing or VLLM_BATCH_INVARIANT; decode is unchanged. Off by default.
+    # See docs/features/quantization/quantized_kvcache.md.
     "VLLM_FLASHINFER_FP8KV_SPLIT_PREFILL": lambda: bool(
         int(os.getenv("VLLM_FLASHINFER_FP8KV_SPLIT_PREFILL", "0"))
     ),
