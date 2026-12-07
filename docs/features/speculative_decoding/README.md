@@ -210,7 +210,7 @@ Lets a DSpark drafter propose more than its trained block: see [Extending DSpark
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `dspark_suffix_min_match` | `integer >= 1` | `None` | Shortest suffix match that extends a request's drafts past the block. Setting it turns the extension on. |
-| `dspark_suffix_confidence` | `float` in `(0, 1)` | `0.9` | Acceptance estimate adaptive verification gives each copied draft. |
+| `dspark_suffix_confidence` | `float` in `(0, 1)` | `0.9` | Acceptance estimate adaptive verification gives each copied draft. Requires `dspark_suffix_min_match`. |
 
 ### Notes
 

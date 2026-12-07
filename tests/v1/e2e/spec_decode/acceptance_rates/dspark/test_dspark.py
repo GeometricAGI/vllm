@@ -19,9 +19,10 @@ from ...utils import (
 )
 
 REGRESSION_TOLERANCE = 0.95
-# Accepted drafts past DSpark's block per draft step on the copy prompts;
-# 0.314 and 0.343 in two runs on B300. Plain DSpark drafts none.
-PAST_BLOCK_THRESHOLD = 0.15
+# Accepted drafts past DSpark's block per draft step on the copy prompts, on
+# B300: 2.522 in two runs with the suffix extension; 0.314 and 0.343 for plain
+# DSpark at the same width.
+PAST_BLOCK_THRESHOLD = 1.4
 
 
 @dataclass(frozen=True)
