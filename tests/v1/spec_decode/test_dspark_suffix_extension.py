@@ -13,6 +13,10 @@ if not current_platform.is_cuda():
 from vllm.triton_utils import triton  # noqa: E402
 from vllm.v1.worker.gpu.spec_decode.dspark.suffix_extension import (  # noqa: E402
     extend_dspark_drafts,
+    init_one_hot_rows,
+)
+from vllm.v1.worker.gpu.spec_decode.suffix.speculator import (  # noqa: E402
+    _suffix_local_scan_kernel,
 )
 
 DEVICE = torch.device("cuda")
@@ -30,7 +34,9 @@ class Batch:
     """Request histories, and drafts with DSpark's block already in the first
     BLOCK columns of every row."""
 
-    def __init__(self, with_logits: bool = True, max_len: int = MAX_LEN):
+    def __init__(
+        self, with_logits: bool = True, max_len: int = MAX_LEN, track_one_hot=True
+    ):
         self.max_len = max_len
         self.token_ids = torch.zeros(
             MAX_REQS, max_len, dtype=torch.int32, device=DEVICE
@@ -44,6 +50,11 @@ class Batch:
         self.draft_logits = (
             torch.full((MAX_REQS, K, VOCAB), 7.0, dtype=torch.bfloat16, device=DEVICE)
             if with_logits
+            else None
+        )
+        self.one_hot_tokens = (
+            init_one_hot_rows(self.draft_logits, BLOCK)
+            if self.draft_logits is not None and track_one_hot
             else None
         )
         self.scratch = torch.zeros(
@@ -77,6 +88,7 @@ class Batch:
             self.draft_tokens,
             self.confidences,
             self.draft_logits,
+            self.one_hot_tokens,
             self.scratch,
             block_size=BLOCK,
             min_match=min_match,
@@ -87,6 +99,16 @@ class Batch:
             max_total_len=max(self.history_lens[slot] for slot in slots),
         )
         return self.draft_tokens[:n].tolist(), self.confidences[:n].tolist()
+
+
+def _assert_one_hot(batch: Batch, slot: int, tokens: list[int]) -> None:
+    """DSpark's block rows untouched, and each row after it exactly one-hot."""
+    assert batch.draft_logits is not None
+    values = batch.draft_logits[slot].float()
+    assert torch.all(values[:BLOCK] == 7.0)
+    for k in range(BLOCK, K):
+        assert values[k, tokens[k]] == 0.0
+        assert torch.isinf(values[k]).sum() == VOCAB - 1
 
 
 # 20 distinct tokens, then the first 10 again: the suffix of length 10 recurs,
@@ -162,20 +184,35 @@ class TestExtendDrafts:
         assert tokens[0] == _COPY
         assert tokens[1] == _unextended(_COPY[:BLOCK])
 
-    def test_one_hot_logits_on_every_slot_after_the_block(self):
-        batch = Batch()
+    @pytest.mark.parametrize("track_one_hot", [True, False])
+    def test_one_hot_logits_on_every_slot_after_the_block(self, track_one_hot):
+        batch = Batch(track_one_hot=track_one_hot)
         batch.set_history(0, _SPAN)  # No match: not extended.
         batch.set_history(3, _REPEAT)  # Extended.
         batch.set_block(1, _COPY[:BLOCK])
         tokens, _ = batch.extend([0, 3], min_match=8)
-        assert batch.draft_logits is not None
-        values = batch.draft_logits.float()
         for row, slot in ((0, 0), (1, 3)):
-            assert torch.all(values[slot, :BLOCK] == 7.0)
-            for k in range(BLOCK, K):
-                logits = values[slot, k]
-                assert logits[tokens[row][k]] == 0.0
-                assert torch.isinf(logits).sum() == VOCAB - 1
+            _assert_one_hot(batch, slot, tokens[row])
+
+    @pytest.mark.parametrize("track_one_hot", [True, False])
+    def test_one_hot_logits_stay_one_hot_across_steps(self, track_one_hot):
+        # Rows change tokens, keep them, and pass to another history.
+        batch = Batch(track_one_hot=track_one_hot)
+        steps = [
+            ([0, 3], {0: _REPEAT, 3: _SPAN}, [_COPY[:BLOCK], DSPARK_DRAFT]),
+            ([0, 3], {0: _REPEAT, 3: _REPEAT}, [_COPY[:BLOCK], _COPY[:BLOCK]]),
+            ([3, 0], {0: _SPAN, 3: _REPEAT}, [_COPY[:BLOCK], [1, 2, 3]]),
+            ([0], {0: [5, 6, 7, 8] * 5}, [[5, 6, 7]]),
+            ([1, 0], {1: _REPEAT, 0: [5, 6, 7, 8] * 5}, [_COPY[:BLOCK], [5, 6, 7]]),
+        ]
+        for slots, histories, blocks in steps:
+            for slot, history in histories.items():
+                batch.set_history(slot, history)
+            for row, block in enumerate(blocks):
+                batch.set_block(row, block)
+            tokens, _ = batch.extend(slots, min_match=4)
+            for row, slot in enumerate(slots):
+                _assert_one_hot(batch, slot, tokens[row])
 
     def test_without_draft_logits(self):
         batch = Batch(with_logits=False)
@@ -203,3 +240,65 @@ class TestExtendDrafts:
         batch.set_block(0, _COPY[:BLOCK])
         tokens, _ = batch.extend([0], min_match=8)
         assert tokens[0] == _COPY
+
+
+def _reference_scan(history, num_sampled, num_blocks, max_depth, block, lp1):
+    """Per chunk of `block` positions: the best match_len * lp1 + pos."""
+    seq_len = len(history)
+    out = [0] * num_blocks
+    for blk in range(num_blocks):
+        for pos in range(blk * block, min((blk + 1) * block, seq_len)):
+            if pos < 1 or num_sampled == 0:
+                continue
+            match_len = 0
+            for t in range(max_depth):
+                src_pos = pos - 1 - t
+                if src_pos < 0 or history[src_pos] != history[seq_len - 1 - t]:
+                    break
+                match_len += 1
+            if match_len > 0:
+                out[blk] = max(out[blk], match_len * lp1 + pos)
+    return out
+
+
+class TestSuffixScan:
+    @pytest.mark.parametrize("max_depth", [1, 4, 16])
+    def test_matches_reference_scan(self, max_depth):
+        # A 2-3 token alphabet makes deep matches and ties common; lengths
+        # include histories shorter than the depth.
+        gen = torch.Generator().manual_seed(max_depth)
+        block, max_len, num_reqs = 32, 160, 6
+        lp1 = max_len + 1
+        num_blocks = triton.cdiv(max_len, block)
+        for trial in range(20):
+            lengths = torch.randint(1, max_len, (num_reqs,), generator=gen).tolist()
+            lengths[0] = min(lengths[0], max_depth)
+            alphabet = 2 + trial % 2
+            histories = [
+                torch.randint(0, alphabet, (n,), generator=gen).tolist()
+                for n in lengths
+            ]
+            num_sampled = [0 if i == 1 else 1 for i in range(num_reqs)]
+            token_ids = torch.full((num_reqs, max_len), 9, dtype=torch.int32)
+            for i, history in enumerate(histories):
+                token_ids[i, : len(history)] = torch.tensor(history)
+            scratch = torch.full(
+                (num_reqs, num_blocks), -7, dtype=torch.int64, device=DEVICE
+            )
+            _suffix_local_scan_kernel[(num_reqs, num_blocks)](
+                token_ids.to(DEVICE),
+                max_len,
+                torch.arange(num_reqs, dtype=torch.int32, device=DEVICE),
+                torch.tensor(lengths, dtype=torch.int32, device=DEVICE),
+                torch.tensor(num_sampled, dtype=torch.int32, device=DEVICE),
+                scratch,
+                num_blocks,
+                lp1,
+                MAX_DEPTH=max_depth,
+                BLOCK=block,
+            )
+            for i, history in enumerate(histories):
+                expected = _reference_scan(
+                    history, num_sampled[i], num_blocks, max_depth, block, lp1
+                )
+                assert scratch[i].tolist() == expected, (trial, i, history)

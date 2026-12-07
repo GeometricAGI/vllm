@@ -58,6 +58,12 @@ def _extend_drafts_kernel(
     conf_stride,
     min_match,
     confidence,
+    cache_ptr,  # [max_num_reqs, K, vocab_size] or None
+    cache_stride_0,
+    cache_stride_1,
+    hot_ptr,  # *int64  [max_num_reqs, hot_stride]: each cache row's 0 column
+    hot_stride,
+    vocab_size,
     BLOCK_W: tl.constexpr,
     K: tl.constexpr,
     K_PO2: tl.constexpr,
@@ -103,6 +109,31 @@ def _extend_drafts_kernel(
     tl.store(tok_row + k, tok, mask=k_mask)
     tl.store(conf_row + k, conf, mask=k_mask)
 
+    if hot_ptr is not None:
+        # The rows after the block are one-hot (see `init_one_hot_rows`) and
+        # written only here: moving each row's 0 costs two stores, not a row.
+        after = k_mask & ~in_block
+        cache_row = cache_ptr + req * cache_stride_0 + k * cache_stride_1
+        hot = hot_ptr + req * hot_stride + k
+        old = tl.load(hot, mask=after, other=0)
+        neg_inf = tl.full([K_PO2], float("-inf"), cache_ptr.dtype.element_ty)
+        zero = tl.zeros([K_PO2], cache_ptr.dtype.element_ty)
+        old_valid = (old >= 0) & (old < vocab_size)
+        tl.store(cache_row + old, neg_inf, mask=after & old_valid & (old != tok))
+        tl.store(cache_row + tok, zero, mask=after & (tok >= 0) & (tok < vocab_size))
+        tl.store(hot, tok, mask=after)
+
+
+def init_one_hot_rows(draft_logits: torch.Tensor, block_size: int) -> torch.Tensor:
+    """Make the draft-logits rows after the block one-hot at token 0, and
+    return the tracker of each row's 0 column that `extend_dspark_drafts` keeps
+    current. Only the extension may write those rows afterwards."""
+    draft_logits[:, block_size:].fill_(float("-inf"))
+    draft_logits[:, block_size:, 0] = 0.0
+    return torch.zeros(
+        draft_logits.shape[:2], dtype=torch.int64, device=draft_logits.device
+    )
+
 
 @triton.jit
 def _one_hot_draft_logits_kernel(
@@ -139,6 +170,7 @@ def extend_dspark_drafts(
     draft_tokens: torch.Tensor,
     confidences: torch.Tensor,
     draft_logits: torch.Tensor | None,
+    one_hot_tokens: torch.Tensor | None,
     scratch: torch.Tensor,
     *,
     block_size: int,
@@ -155,12 +187,17 @@ def extend_dspark_drafts(
     hold each request's history, indexed through `idx_mapping` [B]. `draft_tokens`
     (int64) and `confidences` (fp32) are [>= B, K] with DSpark's block in the
     first `block_size` columns. `draft_logits` [max_num_reqs, K, vocab] gets
-    one-hot rows for every slot after the block. `scratch` (int64)
-    [>= B, cdiv(max_model_len, scan_block)] is a work buffer.
+    one-hot rows for every slot after the block: by moving each row's 0 if
+    `one_hot_tokens` (from `init_one_hot_rows`) tracks it, else by rewriting
+    the rows. `scratch` (int64) [>= B, cdiv(max_model_len, scan_block)] is a
+    work buffer.
 
     `max_total_len`, a host-side upper bound on the batch's `total_len`, sizes
     the scan: occurrences past it are not found.
     """
+    assert one_hot_tokens is None or draft_logits is not None
+    # Logits the extend kernel keeps one-hot itself.
+    cache = draft_logits if one_hot_tokens is not None else None
     num_reqs = idx_mapping.shape[0]
     num_steps = draft_tokens.shape[1]
     num_scan_blocks = min(
@@ -196,13 +233,19 @@ def extend_dspark_drafts(
         confidences.stride(0),
         min_match,
         confidence,
+        cache,
+        cache.stride(0) if cache is not None else 0,
+        cache.stride(1) if cache is not None else 0,
+        one_hot_tokens,
+        one_hot_tokens.stride(0) if one_hot_tokens is not None else 0,
+        cache.shape[-1] if cache is not None else 0,
         BLOCK_W=block_size,
         K=num_steps,
         K_PO2=triton.next_power_of_2(num_steps),
         REDUCE_CHUNK=_REDUCE_CHUNK,
         num_warps=4,
     )
-    if draft_logits is None:
+    if draft_logits is None or one_hot_tokens is not None:
         return
     vocab_size = draft_logits.shape[-1]
     _one_hot_draft_logits_kernel[
@@ -250,6 +293,8 @@ class DSparkSuffixSpeculator(DSparkSpeculator):
         )
         if self.draft_watermarker is not None:
             raise ValueError("dspark_suffix_min_match does not support watermarking.")
+        # See init_one_hot_rows; set in load_model.
+        self.one_hot_tokens: torch.Tensor | None = None
         # Until a new request's confidences arrive, adaptive verification
         # budgets for the block alone: unextended slots past it never survive.
         self.num_initial_drafts = self.num_speculative_steps
@@ -272,6 +317,15 @@ class DSparkSuffixSpeculator(DSparkSpeculator):
         if hasattr(self.model, "sample_sequential"):
             raise ValueError(
                 "dspark_suffix_min_match does not support a fused Markov sampler."
+            )
+        # Under PCP, rank 0's draft logits overwrite the other ranks' rows
+        # (PCPManager.sync_drafts), so those ranks can't track the rows' 0s.
+        if (
+            self.draft_logits is not None
+            and self.vllm_config.parallel_config.prefill_context_parallel_size == 1
+        ):
+            self.one_hot_tokens = init_one_hot_rows(
+                self.draft_logits.values, self.num_speculative_steps
             )
 
     @torch.inference_mode()
@@ -339,6 +393,7 @@ class DSparkSuffixSpeculator(DSparkSpeculator):
             self.draft_tokens,
             self.draft_token_confidence_probs,
             self.draft_logits.values if self.draft_logits is not None else None,
+            self.one_hot_tokens,
             self.scratch,
             block_size=self.num_speculative_steps,
             min_match=self.min_match,

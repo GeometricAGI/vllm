@@ -104,7 +104,10 @@ def _suffix_local_scan_kernel(
     pos = blk * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
     active = (pos >= 1) & (pos < seq_len) & (num_sampled > 0)
     match_len = tl.zeros([BLOCK], dtype=tl.int64)
-    for t in range(MAX_DEPTH):
+    t = tl.full((), 0, tl.int32)
+    # Stop once no candidate still matches: most fail at the first token.
+    any_active = tl.max(active.to(tl.int32), axis=0) > 0
+    while any_active & (t < MAX_DEPTH):
         # Request token t back from its end (newest first).
         tail_pos = seq_len - 1 - t
         tail_tok = tl.load(row + tail_pos, mask=tail_pos >= 0, other=-2)
@@ -113,6 +116,8 @@ def _suffix_local_scan_kernel(
         tok = tl.load(row + src_pos, mask=ok, other=-1)
         active = ok & (tok == tail_tok)
         match_len += active.to(tl.int64)
+        t += 1
+        any_active = tl.max(active.to(tl.int32), axis=0) > 0
 
     score = tl.where(match_len > 0, match_len * Lp1 + pos, 0)
     tl.store(scratch_ptr + scratch_off, tl.max(score, axis=0))
