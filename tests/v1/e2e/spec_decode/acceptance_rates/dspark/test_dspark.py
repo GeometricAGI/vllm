@@ -6,12 +6,21 @@ from dataclasses import dataclass
 import pytest
 
 from tests.evals.gsm8k.gsm8k_eval import evaluate_gsm8k_offline
+from vllm import SamplingParams
 from vllm.config import CompilationConfig
 from vllm.platforms import current_platform
+from vllm.v1.metrics.reader import Vector
 
-from ...utils import compute_acceptance_len, compute_acceptance_rate
+from ...utils import (
+    compute_acceptance_len,
+    compute_acceptance_rate,
+    get_spec_decode_metric_value,
+)
 
 REGRESSION_TOLERANCE = 0.95
+# Accepted drafts past DSpark's block per draft step on the copy prompts;
+# 0.314 and 0.343 in two runs on B300. Plain DSpark drafts none.
+PAST_BLOCK_THRESHOLD = 0.15
 
 
 @dataclass(frozen=True)
@@ -152,3 +161,78 @@ def test_dspark_correctness_and_acceptance_rate(
         assert (
             acceptance_len >= config.reference_acceptance_len * REGRESSION_TOLERANCE
         ), f"{context}: {metrics_summary}"
+
+
+# Text the model is asked to repeat: its answer copies a span of its own prompt.
+_COPY_TEXT = (
+    "The committee met on Tuesday to review the quarterly budget, the hiring "
+    "plan for the platform team, and the schedule for migrating the billing "
+    "service to the new cluster. After a long discussion, it approved the "
+    "budget with two amendments, postponed the hiring plan until the next "
+    "meeting, and asked the infrastructure group to publish a detailed "
+    "migration checklist, including rollback steps, by the end of the month."
+)
+
+
+def test_dspark_suffix_extension(vllm_runner):
+    """With `dspark_suffix_min_match`, requests that repeat their own text get
+    drafts accepted past DSpark's block, and GSM8K accuracy holds."""
+    config = QWEN3_DSPARK_DEEPSPEC
+    block_size = 7  # The draft checkpoint's DSpark block.
+    with vllm_runner(
+        config.model,
+        block_size=None,
+        trust_remote_code=True,
+        speculative_config={
+            "method": "dspark",
+            "model": config.draft_model,
+            "num_speculative_tokens": 16,
+            "draft_sample_method": "probabilistic",
+            "enable_adaptive_verification": True,
+            "dspark_suffix_min_match": 8,
+            **(
+                {"attention_backend": config.attention_backend}
+                if config.attention_backend and current_platform.is_cuda()
+                else {}
+            ),
+        },
+        max_model_len=config.max_model_len,
+        enable_prefix_caching=False,
+        disable_log_stats=False,
+        compilation_config=CompilationConfig(),
+    ) as runner:
+        llm = runner.llm
+        results = evaluate_gsm8k_offline(
+            llm, num_questions=400, max_tokens=config.max_tokens, temperature=1.0
+        )
+        prompt = (
+            "Repeat the following paragraph exactly, three times, separated by "
+            f"blank lines.\n\n{_COPY_TEXT}"
+        )
+        before = llm.get_metrics()
+        llm.chat(
+            [[{"role": "user", "content": prompt}]] * 8,
+            SamplingParams(temperature=1.0, max_tokens=512),
+            chat_template_kwargs={"enable_thinking": False},
+        )
+        after = llm.get_metrics()
+
+    accuracy = results["accuracy"]
+    assert accuracy >= config.reference_accuracy * REGRESSION_TOLERANCE, accuracy
+
+    def per_pos(metrics) -> list[int]:
+        return next(
+            m.values
+            for m in metrics
+            if isinstance(m, Vector)
+            and m.name == "vllm:spec_decode_num_accepted_tokens_per_pos"
+        )
+
+    name = "vllm:spec_decode_num_drafts"
+    num_drafts = get_spec_decode_metric_value(
+        after, name
+    ) - get_spec_decode_metric_value(before, name)
+    accepted = [a - b for a, b in zip(per_pos(after), per_pos(before))]
+    past_block = sum(accepted[block_size:]) / num_drafts
+    print(f"gsm8k_accuracy={accuracy:.3f}, accepted past the block={past_block:.3f}")
+    assert past_block > PAST_BLOCK_THRESHOLD, past_block

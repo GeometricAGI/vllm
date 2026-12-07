@@ -129,6 +129,94 @@ def _one_hot_draft_logits_kernel(
     )
 
 
+def extend_dspark_drafts(
+    token_ids: torch.Tensor,
+    total_len: torch.Tensor,
+    idx_mapping: torch.Tensor,
+    num_sampled: torch.Tensor,
+    draft_tokens: torch.Tensor,
+    confidences: torch.Tensor,
+    draft_logits: torch.Tensor | None,
+    scratch: torch.Tensor,
+    one_hot: torch.Tensor,
+    *,
+    block_size: int,
+    min_match: int,
+    confidence: float,
+    max_depth: int,
+    scan_block: int,
+    max_model_len: int,
+) -> None:
+    """Extend the batch-ordered drafts past DSpark's block, in place.
+
+    `token_ids` [max_num_reqs, >= max_model_len] and `total_len` [max_num_reqs]
+    hold each request's history, indexed through `idx_mapping` [B]. `draft_tokens`
+    (int64) and `confidences` (fp32) are [>= B, K] with DSpark's block in the
+    first `block_size` columns. `draft_logits` [max_num_reqs, K, vocab] gets
+    one-hot rows for every slot after the block. `scratch` (int64)
+    [>= B, cdiv(max_model_len, scan_block)] and `one_hot` (int8) [>= B, K] are
+    work buffers.
+    """
+    num_reqs = idx_mapping.shape[0]
+    num_steps = draft_tokens.shape[1]
+    num_scan_blocks = triton.cdiv(max_model_len, scan_block)
+    lp1 = max_model_len + 1
+    _suffix_local_scan_kernel[(num_reqs, num_scan_blocks)](
+        token_ids,
+        token_ids.stride(0),
+        idx_mapping,
+        total_len,
+        num_sampled,
+        scratch,
+        scratch.stride(0),
+        lp1,
+        MAX_DEPTH=max_depth,
+        BLOCK=scan_block,
+        num_warps=4,
+    )
+    _extend_drafts_kernel[(num_reqs,)](
+        token_ids,
+        token_ids.stride(0),
+        idx_mapping,
+        total_len,
+        num_sampled,
+        scratch,
+        scratch.stride(0),
+        num_scan_blocks,
+        lp1,
+        draft_tokens,
+        draft_tokens.stride(0),
+        confidences,
+        confidences.stride(0),
+        one_hot,
+        min_match,
+        confidence,
+        BLOCK_W=block_size,
+        K=num_steps,
+        K_PO2=triton.next_power_of_2(num_steps),
+        NB_PO2=triton.next_power_of_2(num_scan_blocks),
+        num_warps=4,
+    )
+    if draft_logits is None:
+        return
+    vocab_size = draft_logits.shape[-1]
+    _one_hot_draft_logits_kernel[
+        (num_reqs, num_steps, triton.cdiv(vocab_size, _ONE_HOT_BLOCK))
+    ](
+        draft_logits,
+        draft_logits.stride(0),
+        draft_logits.stride(1),
+        idx_mapping,
+        one_hot,
+        draft_tokens,
+        draft_tokens.stride(0),
+        vocab_size,
+        K=num_steps,
+        BLOCK_V=_ONE_HOT_BLOCK,
+        num_warps=4,
+    )
+
+
 class DSparkSuffixSpeculator(DSparkSpeculator):
     _speculator_name = "DSpark"
 
@@ -151,9 +239,10 @@ class DSparkSuffixSpeculator(DSparkSpeculator):
         self.max_depth = max(self.min_match, _MIN_SCAN_DEPTH)
         max_model_len = self.max_model_len
         self.scan_block = 256 if max_model_len >= 1024 else 128
-        self.num_scan_blocks = triton.cdiv(max_model_len, self.scan_block)
         self.scratch = torch.zeros(
-            (self.max_num_reqs, self.num_scan_blocks), dtype=torch.int64, device=device
+            (self.max_num_reqs, triton.cdiv(max_model_len, self.scan_block)),
+            dtype=torch.int64,
+            device=device,
         )
         self.one_hot = torch.zeros(
             (self.max_num_reqs, self.num_output_steps), dtype=torch.int8, device=device
@@ -226,71 +315,22 @@ class DSparkSuffixSpeculator(DSparkSpeculator):
         )
         if dummy_run or num_speculative_tokens == 0:
             return drafts
-        self.extend_drafts(input_batch.num_reqs, input_batch.idx_mapping, num_sampled)
-        return drafts
-
-    def extend_drafts(
-        self, num_reqs: int, idx_mapping: torch.Tensor, num_sampled: torch.Tensor
-    ) -> None:
-        """Extend the first `num_reqs` rows of the batch-ordered drafts and
-        confidences past DSpark's block, and write one-hot draft logits for
-        every slot after it."""
-        token_ids = self.req_states.all_token_ids.gpu
-        total_len = self.req_states.total_len.gpu
-        lp1 = self.max_model_len + 1
-        num_steps = self.num_output_steps
-        _suffix_local_scan_kernel[(num_reqs, self.num_scan_blocks)](
-            token_ids,
-            token_ids.stride(0),
-            idx_mapping,
-            total_len,
-            num_sampled,
-            self.scratch,
-            self.scratch.stride(0),
-            lp1,
-            MAX_DEPTH=self.max_depth,
-            BLOCK=self.scan_block,
-            num_warps=4,
-        )
-        _extend_drafts_kernel[(num_reqs,)](
-            token_ids,
-            token_ids.stride(0),
-            idx_mapping,
-            total_len,
-            num_sampled,
-            self.scratch,
-            self.scratch.stride(0),
-            self.num_scan_blocks,
-            lp1,
+        num_reqs = input_batch.num_reqs
+        extend_dspark_drafts(
+            self.req_states.all_token_ids.gpu,
+            self.req_states.total_len.gpu,
+            input_batch.idx_mapping[:num_reqs],
+            num_sampled[:num_reqs],
             self.draft_tokens,
-            self.draft_tokens.stride(0),
             self.draft_token_confidence_probs,
-            self.draft_token_confidence_probs.stride(0),
+            self.draft_logits.values if self.draft_logits is not None else None,
+            self.scratch,
             self.one_hot,
-            self.min_match,
-            self.confidence,
-            BLOCK_W=self.num_speculative_steps,
-            K=num_steps,
-            K_PO2=triton.next_power_of_2(num_steps),
-            NB_PO2=triton.next_power_of_2(self.num_scan_blocks),
-            num_warps=4,
+            block_size=self.num_speculative_steps,
+            min_match=self.min_match,
+            confidence=self.confidence,
+            max_depth=self.max_depth,
+            scan_block=self.scan_block,
+            max_model_len=self.max_model_len,
         )
-        if self.draft_logits is None:
-            return
-        cache = self.draft_logits.values
-        vocab_size = cache.shape[-1]
-        _one_hot_draft_logits_kernel[
-            (num_reqs, num_steps, triton.cdiv(vocab_size, _ONE_HOT_BLOCK))
-        ](
-            cache,
-            cache.stride(0),
-            cache.stride(1),
-            idx_mapping,
-            self.one_hot,
-            self.draft_tokens,
-            self.draft_tokens.stride(0),
-            vocab_size,
-            K=num_steps,
-            BLOCK_V=_ONE_HOT_BLOCK,
-            num_warps=4,
-        )
+        return drafts

@@ -18,6 +18,7 @@ from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
     maybe_create_adaptive_verification_manager,
     resolve_adaptive_cudagraph_mode,
 )
+from vllm.v1.worker.gpu.states import RequestState
 
 
 def make_manager(
@@ -193,29 +194,36 @@ def test_new_request_budgets_only_its_initial_drafts(
     # Verification is free, so the budget covers every draft a new request's
     # starting confidences say survives.
     num_steps = 6
-    req_states = SimpleNamespace(
-        num_speculative_steps=num_steps,
-        device=torch.device("cuda"),
+    req_states = RequestState(
         max_num_reqs=2,
-        req_id_to_index={"new": 1},
-        num_computed_tokens_np=np.ones(2, dtype=np.int32),
-        prefill_len=SimpleNamespace(np=np.ones(2, dtype=np.int32)),
+        max_model_len=64,
+        max_num_batched_tokens=64,
+        num_speculative_steps=num_steps,
+        vocab_size=32,
+        device=torch.device("cuda"),
     )
+    req_states.add_request(
+        "new",
+        prompt_len=4,
+        all_token_ids=[1, 2, 3, 4],
+        num_computed_tokens=4,
+        max_tokens=8,
+    )
+    slot = req_states.req_id_to_index["new"]
     manager = AdaptiveVerificationManager(
-        req_states,  # type: ignore[arg-type]
+        req_states,
         torch.zeros(3, dtype=torch.int32, device="cuda"),
         num_bonus_tokens=1,
         max_total_logits=1 << 20,
         num_initial_drafts=num_initial_drafts,
     )
     manager.cost_tables = (np.zeros(3), np.ones(num_steps + 2))
-    manager.add_request(1)
+    manager.add_request(slot)
 
-    expected = [1.0] * expected_budget + [0.0] * (num_steps - expected_budget)
-    assert manager._confidence_probs[1].tolist() == expected
-    manager.get_num_tokens({"new": num_steps + 1}, {"new": list(range(num_steps))})
-    assert manager._batch_budget is not None
-    assert manager._batch_budget[2] == expected_budget
+    num_tokens = manager.get_num_tokens(
+        {"new": num_steps + 1}, {"new": list(range(num_steps))}
+    )
+    assert num_tokens == 1 + expected_budget
 
 
 def test_profiled_batches_seed_cost_curves_via_consumer(monkeypatch):
