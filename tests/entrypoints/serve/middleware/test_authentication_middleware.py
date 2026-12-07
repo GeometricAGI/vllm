@@ -153,3 +153,129 @@ def test_auto_discovered_unprotected_routes_no_auth(task_routes):
         assert resp.status_code == 200, (
             f"[{task}] {test_method} {test_path} should be accessible without token"
         )
+
+
+# ---------------------------------------------------------------------------
+# Tests for the keys the server accepts
+# ---------------------------------------------------------------------------
+
+
+def _statuses(args: Namespace, keys: list[str]) -> dict[str, int]:
+    """The status a server started with `args` answers each of `keys` with."""
+    from vllm.entrypoints.serve.middleware.register import (
+        init_entrypoints_middleware,
+    )
+
+    app = FastAPI()
+
+    async def endpoint():
+        return JSONResponse({"status": "ok"})
+
+    app.add_api_route("/v1/models", endpoint)
+    init_entrypoints_middleware(args, app, supported_tasks=())
+    client = TestClient(app)
+    return {
+        key: client.get(
+            "/v1/models", headers={"Authorization": f"Bearer {key}"}
+        ).status_code
+        for key in keys
+    }
+
+
+def _server_args(api_key: list[str] | None = None) -> Namespace:
+    return Namespace(
+        allowed_origins=["*"],
+        allow_credentials=False,
+        allowed_methods=["*"],
+        allowed_headers=["*"],
+        api_key=api_key,
+        enable_request_id_headers=False,
+        middleware=[],
+    )
+
+
+def test_extra_keys_are_accepted_besides_the_environment_key(monkeypatch):
+    monkeypatch.setenv("VLLM_API_KEY", "old")
+    monkeypatch.setenv("VLLM_EXTRA_API_KEYS", "new, newer\n")
+
+    assert _statuses(_server_args(), ["old", "new", "newer", "other", "new,"]) == {
+        "old": 200,
+        "new": 200,
+        "newer": 200,
+        "other": 401,
+        "new,": 401,
+    }
+
+
+def test_extra_keys_are_accepted_besides_the_argument_keys(monkeypatch):
+    monkeypatch.setenv("VLLM_API_KEY", "shadowed")
+    monkeypatch.setenv("VLLM_EXTRA_API_KEYS", "new")
+
+    assert _statuses(_server_args(["old"]), ["old", "new", "shadowed"]) == {
+        "old": 200,
+        "new": 200,
+        "shadowed": 401,
+    }
+
+
+def test_extra_keys_alone_still_require_a_key(monkeypatch):
+    monkeypatch.delenv("VLLM_API_KEY", raising=False)
+    monkeypatch.setenv("VLLM_EXTRA_API_KEYS", "new")
+
+    assert _statuses(_server_args(), ["new", "other"]) == {"new": 200, "other": 401}
+
+
+def test_without_extra_keys_only_the_environment_key_is_accepted(monkeypatch):
+    monkeypatch.setenv("VLLM_API_KEY", "old")
+    monkeypatch.delenv("VLLM_EXTRA_API_KEYS", raising=False)
+
+    assert _statuses(_server_args(), ["old", "", "new"]) == {
+        "old": 200,
+        "": 401,
+        "new": 401,
+    }
+
+
+def test_no_key_at_all_leaves_the_server_open(monkeypatch):
+    monkeypatch.delenv("VLLM_API_KEY", raising=False)
+    monkeypatch.setenv("VLLM_EXTRA_API_KEYS", " , ")
+
+    assert _statuses(_server_args(), ["anything"]) == {"anything": 200}
+
+
+def _key_warnings(monkeypatch, args: Namespace) -> list[str]:
+    """What a server started with `args` warns about its keys."""
+    from vllm.entrypoints.serve.middleware import register
+
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        register.logger,
+        "warning",
+        lambda message, *values: warnings.append(message % values),
+    )
+    register.api_keys(args)
+    return warnings
+
+
+def test_a_server_with_extra_keys_warns_how_many_keys_it_accepts(monkeypatch):
+    monkeypatch.setenv("VLLM_API_KEY", "old-secret")
+    monkeypatch.setenv("VLLM_EXTRA_API_KEYS", "new-secret,newer-secret")
+
+    (warning,) = _key_warnings(monkeypatch, _server_args())
+
+    assert "accepts 3 API keys, 2 of them only from VLLM_EXTRA_API_KEYS" in warning
+    assert "secret" not in warning
+
+
+def test_an_extra_key_that_repeats_the_servers_own_is_not_another_key(monkeypatch):
+    monkeypatch.setenv("VLLM_API_KEY", "new")
+    monkeypatch.setenv("VLLM_EXTRA_API_KEYS", "new new")
+
+    assert _key_warnings(monkeypatch, _server_args()) == []
+    assert _statuses(_server_args(), ["new", "old"]) == {"new": 200, "old": 401}
+
+
+def test_a_server_without_extra_keys_warns_nothing(monkeypatch):
+    monkeypatch.delenv("VLLM_EXTRA_API_KEYS", raising=False)
+
+    assert _key_warnings(monkeypatch, _server_args(["one", "two"])) == []

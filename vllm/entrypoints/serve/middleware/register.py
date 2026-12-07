@@ -16,6 +16,26 @@ from .log_response import log_response
 logger = init_logger(__name__)
 
 
+def api_keys(args: Namespace) -> list[str]:
+    """The keys the server accepts: --api-key, or VLLM_API_KEY without it,
+    and the keys of VLLM_EXTRA_API_KEYS with either, each once.
+
+    Extra keys are for the time a key is being changed, so a server that
+    accepts any logs a warning with how many keys it accepts: one left behind
+    is an old key that still opens the server. No key's value is logged.
+    """
+    main = [key for key in (args.api_key or [envs.VLLM_API_KEY]) if key]
+    keys = list(dict.fromkeys([*main, *envs.VLLM_EXTRA_API_KEYS]))
+    if extra := len(keys) - len(set(main)):
+        logger.warning(
+            "The API server accepts %d API keys, %d of them only from "
+            "VLLM_EXTRA_API_KEYS. Remove the keys that are no longer in use.",
+            len(keys),
+            extra,
+        )
+    return keys
+
+
 def init_entrypoints_middleware(
     args: Namespace,
     app: FastAPI,
@@ -29,8 +49,7 @@ def init_entrypoints_middleware(
         allow_headers=args.allowed_headers,
     )
 
-    # Ensure --api-key option from CLI takes precedence over VLLM_API_KEY
-    if tokens := [key for key in (args.api_key or [envs.VLLM_API_KEY]) if key]:
+    if tokens := api_keys(args):
         from .authenticate import AuthenticationMiddleware
 
         app.add_middleware(AuthenticationMiddleware, tokens=tokens)
