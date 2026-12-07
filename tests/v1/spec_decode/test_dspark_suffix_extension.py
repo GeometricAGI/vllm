@@ -12,6 +12,8 @@ if not current_platform.is_cuda():
 
 from vllm.triton_utils import triton  # noqa: E402
 from vllm.v1.worker.gpu.spec_decode.dspark.suffix_extension import (  # noqa: E402
+    _SCAN_PROGRAMS,
+    _strided_scan_kernel,
     extend_dspark_drafts,
     init_one_hot_rows,
 )
@@ -41,7 +43,6 @@ class Batch:
         self.token_ids = torch.zeros(
             MAX_REQS, max_len, dtype=torch.int32, device=DEVICE
         )
-        self.history_lens = [0] * MAX_REQS
         self.total_len = torch.zeros(MAX_REQS, dtype=torch.int32, device=DEVICE)
         self.draft_tokens = torch.zeros(MAX_REQS, K, dtype=torch.int64, device=DEVICE)
         self.draft_tokens[:, :BLOCK] = torch.tensor(DSPARK_DRAFT)
@@ -58,16 +59,12 @@ class Batch:
             else None
         )
         self.scratch = torch.zeros(
-            MAX_REQS,
-            triton.cdiv(max_len, SCAN_BLOCK),
-            dtype=torch.int64,
-            device=DEVICE,
+            MAX_REQS, _SCAN_PROGRAMS, dtype=torch.int64, device=DEVICE
         )
 
     def set_history(self, slot: int, tokens: list[int]) -> None:
         self.token_ids[slot, : len(tokens)] = torch.tensor(tokens)
         self.total_len[slot] = len(tokens)
-        self.history_lens[slot] = len(tokens)
 
     def set_block(self, row: int, block: list[int]) -> None:
         self.draft_tokens[row, :BLOCK] = torch.tensor(block)
@@ -79,26 +76,46 @@ class Batch:
         num_sampled: list[int] | None = None,
         confidence: float = 0.9,
     ) -> tuple[list[list[int]], list[list[float]]]:
+        """Extend rows 0..len(slots)-1; a slot of -1 marks a padding row."""
         n = len(slots)
+        self.launch(
+            torch.tensor(slots, dtype=torch.int32, device=DEVICE),
+            torch.tensor(num_sampled or [1] * n, dtype=torch.int32, device=DEVICE),
+            n,
+            1,
+            min_match,
+            confidence,
+        )
+        return self.draft_tokens[:n].tolist(), self.confidences[:n].tolist()
+
+    def launch(
+        self,
+        idx_mapping: torch.Tensor,
+        num_sampled: torch.Tensor,
+        num_reqs: int,
+        idx_mapping_stride: int,
+        min_match: int,
+        confidence: float = 0.9,
+    ) -> None:
         extend_dspark_drafts(
             self.token_ids,
             self.total_len,
-            torch.tensor(slots, dtype=torch.int32, device=DEVICE),
-            torch.tensor(num_sampled or [1] * n, dtype=torch.int32, device=DEVICE),
+            idx_mapping,
+            num_sampled,
             self.draft_tokens,
             self.confidences,
             self.draft_logits,
             self.one_hot_tokens,
             self.scratch,
+            num_reqs=num_reqs,
+            idx_mapping_stride=idx_mapping_stride,
             block_size=BLOCK,
             min_match=min_match,
             confidence=confidence,
             max_depth=max(min_match, 24),
             scan_block=SCAN_BLOCK,
             max_model_len=self.max_len,
-            max_total_len=max(self.history_lens[slot] for slot in slots),
         )
-        return self.draft_tokens[:n].tolist(), self.confidences[:n].tolist()
 
 
 def _assert_one_hot(batch: Batch, slot: int, tokens: list[int]) -> None:
@@ -214,6 +231,64 @@ class TestExtendDrafts:
             for row, slot in enumerate(slots):
                 _assert_one_hot(batch, slot, tokens[row])
 
+    @pytest.mark.parametrize("track_one_hot", [True, False])
+    def test_padding_rows_are_left_alone(self, track_one_hot):
+        # The layout of DSpark's sample_idx_mapping: row b's request at b * 3,
+        # -1 for a CUDA graph's padding rows.
+        batch = Batch(track_one_hot=track_one_hot)
+        batch.set_history(1, _REPEAT)
+        batch.set_history(2, _REPEAT)
+        for row in range(3):
+            batch.set_block(row, _COPY[:BLOCK])
+        batch.draft_tokens[0, BLOCK:] = -5
+        batch.draft_tokens[2, BLOCK:] = -5
+        assert batch.draft_logits is not None
+        logits_before = batch.draft_logits.clone()
+        idx_mapping = torch.full((9,), 7, dtype=torch.int64, device=DEVICE)
+        idx_mapping[0::3] = torch.tensor([-1, 1, -1])
+        batch.launch(
+            idx_mapping,
+            torch.ones(3, dtype=torch.int32, device=DEVICE),
+            num_reqs=3,
+            idx_mapping_stride=3,
+            min_match=8,
+        )
+        tokens = batch.draft_tokens.tolist()
+        assert tokens[1] == _COPY
+        assert tokens[0][BLOCK:] == tokens[2][BLOCK:] == [-5] * (K - BLOCK)
+        # Only slot 1's logits changed; slot 2 had a history but no row.
+        changed = (batch.draft_logits != logits_before).flatten(1).any(dim=1)
+        assert changed.tolist() == [False, True, False, False]
+        _assert_one_hot(batch, 1, tokens[1])
+
+    def test_cuda_graph_replay_with_padding_rows(self):
+        # Captured at 4 rows with every row padding, replayed with 2 real ones:
+        # the same drafts and logits as an eager launch.
+        eager, graphed = Batch(), Batch()
+        for batch in (eager, graphed):
+            batch.set_history(0, _REPEAT)
+            batch.set_history(3, [5, 6, 7, 8] * 5)
+            batch.set_block(0, [5, 6, 7])
+            batch.set_block(1, _COPY[:BLOCK])
+        eager.extend([3, 0], min_match=4)
+
+        idx_mapping = torch.full((4,), -1, dtype=torch.int32, device=DEVICE)
+        num_sampled = torch.zeros(4, dtype=torch.int32, device=DEVICE)
+        graphed.launch(idx_mapping, num_sampled, 4, 1, min_match=4)  # Compile.
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            graphed.launch(idx_mapping, num_sampled, 4, 1, min_match=4)
+        idx_mapping[:2] = torch.tensor([3, 0])
+        num_sampled[:2] = 1
+        graph.replay()
+        torch.cuda.synchronize()
+
+        assert torch.equal(graphed.draft_tokens[:2], eager.draft_tokens[:2])
+        assert torch.equal(graphed.confidences[:2], eager.confidences[:2])
+        assert graphed.draft_logits is not None and eager.draft_logits is not None
+        assert torch.equal(graphed.draft_logits, eager.draft_logits)
+
     def test_without_draft_logits(self):
         batch = Batch(with_logits=False)
         batch.set_history(0, _REPEAT)
@@ -221,19 +296,17 @@ class TestExtendDrafts:
         tokens, _ = batch.extend([0], min_match=8)
         assert tokens[0] == _COPY
 
-    def test_scan_blocks_past_the_batch_history_are_ignored(self):
+    def test_stale_scan_results_are_overwritten(self):
         batch = Batch()
         batch.set_history(0, _REPEAT)
         batch.set_block(0, _COPY[:BLOCK])
-        # A stale score in the second scan block, which no history here reaches:
-        # a 30-token match ending at position 2.
-        batch.scratch[0, 1] = 30 * (MAX_LEN + 1) + 2
+        # A stale score everywhere: a 30-token match ending at position 2.
+        batch.scratch.fill_(30 * (MAX_LEN + 1) + 2)
         tokens, _ = batch.extend([0], min_match=8)
         assert tokens[0] == _COPY
 
-    def test_match_past_the_first_reduction_chunk(self):
-        # The earlier occurrence is in scan block 1054, past the 1024 blocks
-        # the extend kernel reduces at a time.
+    def test_match_deep_in_a_long_history(self):
+        # 547 scan chunks, spread over every scan program of a lone request.
         filler = torch.randint(100, 1000, (135_000,)).tolist()
         batch = Batch(with_logits=False, max_len=140_000)
         batch.set_history(0, filler + _REPEAT)
@@ -297,8 +370,24 @@ class TestSuffixScan:
                 MAX_DEPTH=max_depth,
                 BLOCK=block,
             )
+            # The fixed-grid scan DSpark captures: 3 programs per request.
+            strided = torch.full((num_reqs, 3), -7, dtype=torch.int64, device=DEVICE)
+            _strided_scan_kernel[(num_reqs, 3)](
+                token_ids.to(DEVICE),
+                max_len,
+                torch.arange(num_reqs, dtype=torch.int32, device=DEVICE),
+                1,
+                torch.tensor(lengths, dtype=torch.int32, device=DEVICE),
+                torch.tensor(num_sampled, dtype=torch.int32, device=DEVICE),
+                strided,
+                3,
+                lp1,
+                MAX_DEPTH=max_depth,
+                BLOCK=block,
+            )
             for i, history in enumerate(histories):
                 expected = _reference_scan(
                     history, num_sampled[i], num_blocks, max_depth, block, lp1
                 )
                 assert scratch[i].tolist() == expected, (trial, i, history)
+                assert strided[i].max().item() == max(expected), (trial, i)
