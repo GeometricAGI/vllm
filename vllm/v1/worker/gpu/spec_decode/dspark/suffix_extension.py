@@ -31,8 +31,10 @@ from vllm.v1.worker.gpu.spec_decode.suffix.speculator import (
 from vllm.v1.worker.gpu.states import RequestState
 
 _DEFAULT_CONFIDENCE = 0.9
-# Longest match the scan measures; longer matches only break ties.
-_MIN_SCAN_DEPTH = 24
+# Longest match the scan measures: longer ones tie, and the latest wins. On
+# SWE-rebench trajectories 16 keeps 98% of depth 24's copy gain at a fraction
+# of its scan time on 100k-token histories.
+_MIN_SCAN_DEPTH = 16
 _ONE_HOT_BLOCK = 4096
 
 

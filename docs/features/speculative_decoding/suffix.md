@@ -74,7 +74,7 @@ vllm serve <target-model> \
   }'
 ```
 
-- Each step, the drafter proposes its block. Then each request's latest tokens are matched against the request's own prompt and output, as above, without the corpus.
+- Each step, the drafter proposes its block. Then each request's latest tokens are matched against the request's own prompt and output, without the corpus: the longest match wins, measured up to 16 tokens (or `dspark_suffix_min_match`, if larger), and among equal matches the latest.
 - A request is extended when its match is at least `dspark_suffix_min_match` tokens long and the tokens that followed the earlier occurrence begin with the drafter's whole block. The drafts after the block are the tokens that followed.
 - Copied drafts carry the acceptance estimate `dspark_suffix_confidence`. The slots after them, and every slot after the block of a request that isn't extended, carry `0`, so [adaptive verification](adaptive_verification.md) verifies only the slots worth their cost.
 - Every draft after the block gets a one-hot draft distribution, so probabilistic rejection sampling keeps the target's output distribution.
