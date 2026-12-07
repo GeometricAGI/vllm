@@ -16,6 +16,13 @@ from .log_response import log_response
 logger = init_logger(__name__)
 
 
+def api_keys(args: Namespace) -> list[str]:
+    """The keys the server accepts: --api-key, or VLLM_API_KEY without it,
+    and the keys of VLLM_EXTRA_API_KEYS with either."""
+    keys = [*(args.api_key or [envs.VLLM_API_KEY]), *envs.VLLM_EXTRA_API_KEYS]
+    return [key for key in keys if key]
+
+
 def init_entrypoints_middleware(
     args: Namespace,
     app: FastAPI,
@@ -29,8 +36,7 @@ def init_entrypoints_middleware(
         allow_headers=args.allowed_headers,
     )
 
-    # Ensure --api-key option from CLI takes precedence over VLLM_API_KEY
-    if tokens := [key for key in (args.api_key or [envs.VLLM_API_KEY]) if key]:
+    if tokens := api_keys(args):
         from .authenticate import AuthenticationMiddleware
 
         app.add_middleware(AuthenticationMiddleware, tokens=tokens)

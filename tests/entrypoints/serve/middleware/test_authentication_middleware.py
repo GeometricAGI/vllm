@@ -284,3 +284,91 @@ def test_root_path_unguarded_route_still_accessible():
 
     resp = client.get("/health")
     assert resp.status_code == 200, "/health should not require auth"
+
+
+# ---------------------------------------------------------------------------
+# Tests for the keys the server accepts
+# ---------------------------------------------------------------------------
+
+
+def _statuses(args: Namespace, keys: list[str]) -> dict[str, int]:
+    """The status a server started with `args` answers each of `keys` with."""
+    from vllm.entrypoints.serve.middleware.register import (
+        init_entrypoints_middleware,
+    )
+
+    app = FastAPI()
+
+    async def endpoint():
+        return JSONResponse({"status": "ok"})
+
+    app.add_api_route("/v1/models", endpoint)
+    init_entrypoints_middleware(args, app, supported_tasks=())
+    client = TestClient(app)
+    return {
+        key: client.get(
+            "/v1/models", headers={"Authorization": f"Bearer {key}"}
+        ).status_code
+        for key in keys
+    }
+
+
+def _server_args(api_key: list[str] | None = None) -> Namespace:
+    return Namespace(
+        allowed_origins=["*"],
+        allow_credentials=False,
+        allowed_methods=["*"],
+        allowed_headers=["*"],
+        api_key=api_key,
+        enable_request_id_headers=False,
+        middleware=[],
+    )
+
+
+def test_extra_keys_are_accepted_besides_the_environment_key(monkeypatch):
+    monkeypatch.setenv("VLLM_API_KEY", "old")
+    monkeypatch.setenv("VLLM_EXTRA_API_KEYS", "new, newer\n")
+
+    assert _statuses(_server_args(), ["old", "new", "newer", "other", "new,"]) == {
+        "old": 200,
+        "new": 200,
+        "newer": 200,
+        "other": 401,
+        "new,": 401,
+    }
+
+
+def test_extra_keys_are_accepted_besides_the_argument_keys(monkeypatch):
+    monkeypatch.setenv("VLLM_API_KEY", "shadowed")
+    monkeypatch.setenv("VLLM_EXTRA_API_KEYS", "new")
+
+    assert _statuses(_server_args(["old"]), ["old", "new", "shadowed"]) == {
+        "old": 200,
+        "new": 200,
+        "shadowed": 401,
+    }
+
+
+def test_extra_keys_alone_still_require_a_key(monkeypatch):
+    monkeypatch.delenv("VLLM_API_KEY", raising=False)
+    monkeypatch.setenv("VLLM_EXTRA_API_KEYS", "new")
+
+    assert _statuses(_server_args(), ["new", "other"]) == {"new": 200, "other": 401}
+
+
+def test_without_extra_keys_only_the_environment_key_is_accepted(monkeypatch):
+    monkeypatch.setenv("VLLM_API_KEY", "old")
+    monkeypatch.delenv("VLLM_EXTRA_API_KEYS", raising=False)
+
+    assert _statuses(_server_args(), ["old", "", "new"]) == {
+        "old": 200,
+        "": 401,
+        "new": 401,
+    }
+
+
+def test_no_key_at_all_leaves_the_server_open(monkeypatch):
+    monkeypatch.delenv("VLLM_API_KEY", raising=False)
+    monkeypatch.setenv("VLLM_EXTRA_API_KEYS", " , ")
+
+    assert _statuses(_server_args(), ["anything"]) == {"anything": 200}
