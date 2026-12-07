@@ -10,6 +10,7 @@ from vllm import SamplingParams
 from vllm.config import CompilationConfig
 from vllm.platforms import current_platform
 from vllm.v1.metrics.reader import Vector
+from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSuffixSpeculatorConfig
 
 from ...utils import (
     compute_acceptance_len,
@@ -202,6 +203,9 @@ def test_dspark_suffix_extension(vllm_runner):
         compilation_config=CompilationConfig(),
     ) as runner:
         llm = runner.llm
+        # A draft model declaring its config must not bypass the suffix path.
+        spec_config = llm.llm_engine.vllm_config.speculative_config
+        assert isinstance(spec_config.speculator_config, DSparkSuffixSpeculatorConfig)
         results = evaluate_gsm8k_offline(
             llm, num_questions=400, max_tokens=config.max_tokens, temperature=1.0
         )

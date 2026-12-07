@@ -383,9 +383,14 @@ def get_speculator_config_class(
     if spec_config.custom_method is not None:
         return config_cls
     declared_cls = _get_draft_declared_config_class(spec_config)
-    if declared_cls is not None and issubclass(declared_cls, config_cls):
-        return declared_cls
-    return config_cls.specialize(spec_config)
+    if declared_cls is None or not issubclass(declared_cls, config_cls):
+        return config_cls.specialize(spec_config)
+    # A specialization replaces the declared config only if it refines it: e.g.
+    # multi-module MTP does not apply to a Gemma4 MTP draft.
+    specialized_cls = declared_cls.specialize(spec_config)
+    if issubclass(specialized_cls, declared_cls):
+        return specialized_cls
+    return declared_cls
 
 
 def _get_draft_declared_config_class(

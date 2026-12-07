@@ -52,9 +52,16 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
 
     @classmethod
     def specialize(cls, spec: "SpeculativeConfig") -> type["SpeculatorConfig"]:
-        if spec.dspark_suffix_min_match is not None:
-            return DSparkSuffixSpeculatorConfig
-        return cls
+        if spec.dspark_suffix_min_match is None or issubclass(
+            cls, DSparkSuffixSpeculatorConfig
+        ):
+            return cls
+        if cls is not DSparkSpeculatorConfig:
+            # The suffix config extends DSpark's own, not this subclass.
+            raise ValueError(
+                f"dspark_suffix_min_match is not supported by {cls.__name__}."
+            )
+        return DSparkSuffixSpeculatorConfig
 
     @classmethod
     def default_model(cls, spec: "SpeculativeConfig") -> str | None:
@@ -105,6 +112,11 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
 
     @classmethod
     def apply_options(cls, spec: "SpeculativeConfig") -> None:
+        if (
+            spec.dspark_suffix_confidence is not None
+            and spec.dspark_suffix_min_match is None
+        ):
+            raise ValueError("dspark_suffix_confidence needs dspark_suffix_min_match.")
         draft = spec.draft_model_config
         hf_config = draft.hf_config
         dspark_draft_topk = spec.dspark_draft_topk
@@ -182,6 +194,17 @@ class DSparkSuffixSpeculatorConfig(DSparkSpeculatorConfig):
     )
     # Every draft step scans each request's whole token history.
     prefer_dense_token_history = True
+
+    @property
+    def num_lookahead_tokens(self) -> int:
+        # The draft model writes KV for its block only; the slots copied after
+        # it are verified by the target, which the scheduler already reserves.
+        block_size = dspark_block_size(self.spec_config)
+        assert block_size is not None
+        hf_config = self.spec_config.draft_model_config.hf_config
+        if getattr(hf_config, "sample_from_anchor", True):
+            return block_size
+        return block_size + 1
 
     @classmethod
     def apply_options(cls, spec: "SpeculativeConfig") -> None:
