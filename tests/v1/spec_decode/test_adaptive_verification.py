@@ -185,6 +185,39 @@ def test_budget_stops_where_marginal_drafts_stop_paying_for_themselves():
     assert num_non_draft_tokens == {"low": 1, "high": 1}
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize(("num_initial_drafts", "expected_budget"), [(None, 6), (2, 2)])
+def test_new_request_budgets_only_its_initial_drafts(
+    num_initial_drafts, expected_budget
+):
+    # Verification is free, so the budget covers every draft a new request's
+    # starting confidences say survives.
+    num_steps = 6
+    req_states = SimpleNamespace(
+        num_speculative_steps=num_steps,
+        device=torch.device("cuda"),
+        max_num_reqs=2,
+        req_id_to_index={"new": 1},
+        num_computed_tokens_np=np.ones(2, dtype=np.int32),
+        prefill_len=SimpleNamespace(np=np.ones(2, dtype=np.int32)),
+    )
+    manager = AdaptiveVerificationManager(
+        req_states,  # type: ignore[arg-type]
+        torch.zeros(3, dtype=torch.int32, device="cuda"),
+        num_bonus_tokens=1,
+        max_total_logits=1 << 20,
+        num_initial_drafts=num_initial_drafts,
+    )
+    manager.cost_tables = (np.zeros(3), np.ones(num_steps + 2))
+    manager.add_request(1)
+
+    expected = [1.0] * expected_budget + [0.0] * (num_steps - expected_budget)
+    assert manager._confidence_probs[1].tolist() == expected
+    manager.get_num_tokens({"new": num_steps + 1}, {"new": list(range(num_steps))})
+    assert manager._batch_budget is not None
+    assert manager._batch_budget[2] == expected_budget
+
+
 def test_profiled_batches_seed_cost_curves_via_consumer(monkeypatch):
     manager = AdaptiveVerificationManager.__new__(AdaptiveVerificationManager)
     manager.req_states = SimpleNamespace(max_num_batched_tokens=4096, max_num_reqs=64)

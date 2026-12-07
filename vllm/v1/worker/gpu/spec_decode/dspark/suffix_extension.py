@@ -160,6 +160,9 @@ class DSparkSuffixSpeculator(DSparkSpeculator):
         )
         if self.draft_watermarker is not None:
             raise ValueError("dspark_suffix_min_match does not support watermarking.")
+        # Until a new request's confidences arrive, adaptive verification
+        # budgets for the block alone: unextended slots past it never survive.
+        self.num_initial_drafts = self.num_speculative_steps
 
     def _num_draft_model_steps(self) -> int:
         block_size = dspark_block_size(self.speculative_config)

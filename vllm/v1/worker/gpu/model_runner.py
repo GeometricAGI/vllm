@@ -748,6 +748,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             target_layer_names=target_attn_layer_names,
             additional_attn_cg_support=additional_attn_cg_support,
             copy_admitted_drafts_to_host=self.batch_sharder is not None,
+            num_initial_drafts=getattr(self.speculator, "num_initial_drafts", None),
         )
 
         self.block_tables = BlockTables(
