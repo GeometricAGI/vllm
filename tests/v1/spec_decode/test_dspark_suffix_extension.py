@@ -30,10 +30,12 @@ class Batch:
     """Request histories, and drafts with DSpark's block already in the first
     BLOCK columns of every row."""
 
-    def __init__(self, with_logits: bool = True):
+    def __init__(self, with_logits: bool = True, max_len: int = MAX_LEN):
+        self.max_len = max_len
         self.token_ids = torch.zeros(
-            MAX_REQS, MAX_LEN, dtype=torch.int32, device=DEVICE
+            MAX_REQS, max_len, dtype=torch.int32, device=DEVICE
         )
+        self.history_lens = [0] * MAX_REQS
         self.total_len = torch.zeros(MAX_REQS, dtype=torch.int32, device=DEVICE)
         self.draft_tokens = torch.zeros(MAX_REQS, K, dtype=torch.int64, device=DEVICE)
         self.draft_tokens[:, :BLOCK] = torch.tensor(DSPARK_DRAFT)
@@ -44,10 +46,17 @@ class Batch:
             if with_logits
             else None
         )
+        self.scratch = torch.zeros(
+            MAX_REQS,
+            triton.cdiv(max_len, SCAN_BLOCK),
+            dtype=torch.int64,
+            device=DEVICE,
+        )
 
     def set_history(self, slot: int, tokens: list[int]) -> None:
         self.token_ids[slot, : len(tokens)] = torch.tensor(tokens)
         self.total_len[slot] = len(tokens)
+        self.history_lens[slot] = len(tokens)
 
     def set_block(self, row: int, block: list[int]) -> None:
         self.draft_tokens[row, :BLOCK] = torch.tensor(block)
@@ -68,19 +77,14 @@ class Batch:
             self.draft_tokens,
             self.confidences,
             self.draft_logits,
-            torch.zeros(
-                MAX_REQS,
-                triton.cdiv(MAX_LEN, SCAN_BLOCK),
-                dtype=torch.int64,
-                device=DEVICE,
-            ),
-            torch.zeros(MAX_REQS, K, dtype=torch.int8, device=DEVICE),
+            self.scratch,
             block_size=BLOCK,
             min_match=min_match,
             confidence=confidence,
             max_depth=max(min_match, 24),
             scan_block=SCAN_BLOCK,
-            max_model_len=MAX_LEN,
+            max_model_len=self.max_len,
+            max_total_len=max(self.history_lens[slot] for slot in slots),
         )
         return self.draft_tokens[:n].tolist(), self.confidences[:n].tolist()
 
@@ -176,6 +180,26 @@ class TestExtendDrafts:
     def test_without_draft_logits(self):
         batch = Batch(with_logits=False)
         batch.set_history(0, _REPEAT)
+        batch.set_block(0, _COPY[:BLOCK])
+        tokens, _ = batch.extend([0], min_match=8)
+        assert tokens[0] == _COPY
+
+    def test_scan_blocks_past_the_batch_history_are_ignored(self):
+        batch = Batch()
+        batch.set_history(0, _REPEAT)
+        batch.set_block(0, _COPY[:BLOCK])
+        # A stale score in the second scan block, which no history here reaches:
+        # a 30-token match ending at position 2.
+        batch.scratch[0, 1] = 30 * (MAX_LEN + 1) + 2
+        tokens, _ = batch.extend([0], min_match=8)
+        assert tokens[0] == _COPY
+
+    def test_match_past_the_first_reduction_chunk(self):
+        # The earlier occurrence is in scan block 1054, past the 1024 blocks
+        # the extend kernel reduces at a time.
+        filler = torch.randint(100, 1000, (135_000,)).tolist()
+        batch = Batch(with_logits=False, max_len=140_000)
+        batch.set_history(0, filler + _REPEAT)
         batch.set_block(0, _COPY[:BLOCK])
         tokens, _ = batch.extend([0], min_match=8)
         assert tokens[0] == _COPY

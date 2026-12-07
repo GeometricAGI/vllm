@@ -17,6 +17,7 @@ verification to trim them.
 
 from typing import Any
 
+import numpy as np
 import torch
 
 from vllm.config import VllmConfig
@@ -36,6 +37,8 @@ _DEFAULT_CONFIDENCE = 0.9
 # of its scan time on 100k-token histories.
 _MIN_SCAN_DEPTH = 16
 _ONE_HOT_BLOCK = 4096
+# Scan blocks reduced per iteration, so one compiled kernel serves any length.
+_REDUCE_CHUNK = 1024
 
 
 @triton.jit
@@ -53,13 +56,12 @@ def _extend_drafts_kernel(
     draft_tokens_stride,
     conf_ptr,  # *fp32  [B, K], DSpark's block in the first BLOCK_W
     conf_stride,
-    one_hot_ptr,  # *int8  [B, K] (output)
     min_match,
     confidence,
     BLOCK_W: tl.constexpr,
     K: tl.constexpr,
     K_PO2: tl.constexpr,
-    NB_PO2: tl.constexpr,
+    REDUCE_CHUNK: tl.constexpr,
 ):
     b = tl.program_id(0).to(tl.int64)
     req = tl.load(idx_mapping_ptr + b).to(tl.int64)
@@ -67,11 +69,13 @@ def _extend_drafts_kernel(
     num_sampled = tl.load(num_sampled_ptr + b)
     row = token_ids_ptr + req * token_ids_stride
 
-    nb = tl.arange(0, NB_PO2).to(tl.int64)
-    score = tl.max(
-        tl.load(scratch_ptr + b * scratch_stride + nb, mask=nb < num_blocks, other=0),
-        axis=0,
-    )
+    score = tl.zeros((), tl.int64)
+    for start in range(0, num_blocks, REDUCE_CHUNK):
+        nb = start + tl.arange(0, REDUCE_CHUNK).to(tl.int64)
+        chunk = tl.load(
+            scratch_ptr + b * scratch_stride + nb, mask=nb < num_blocks, other=0
+        )
+        score = tl.maximum(score, tl.max(chunk, axis=0))
     match_len = score // Lp1
     match_end = score - match_len * Lp1
     num_copies = tl.minimum(seq_len - match_end, K)
@@ -96,11 +100,8 @@ def _extend_drafts_kernel(
 
     tok = tl.where(in_block, dspark_tok, tl.where(is_copy, copied, filler))
     conf = tl.where(in_block, dspark_conf, tl.where(is_copy, confidence, 0.0))
-    # Every slot not holding DSpark's own sample.
-    one_hot = k >= BLOCK_W
     tl.store(tok_row + k, tok, mask=k_mask)
     tl.store(conf_row + k, conf, mask=k_mask)
-    tl.store(one_hot_ptr + b * K + k, one_hot.to(tl.int8), mask=k_mask)
 
 
 @triton.jit
@@ -109,17 +110,16 @@ def _one_hot_draft_logits_kernel(
     cache_stride_0,
     cache_stride_1,
     idx_mapping_ptr,  # *int32  [B]
-    one_hot_ptr,  # *int8  [B, K]
     draft_tokens_ptr,  # *int64  [B, K]
     draft_tokens_stride,
     vocab_size,
-    K: tl.constexpr,
+    BLOCK_W: tl.constexpr,
     BLOCK_V: tl.constexpr,
 ):
+    """One-hot rows for every slot after DSpark's block, filler included: an
+    adaptive budget above the copied drafts can still verify filler."""
     b = tl.program_id(0).to(tl.int64)
-    k = tl.program_id(1).to(tl.int64)
-    if tl.load(one_hot_ptr + b * K + k) == 0:
-        return
+    k = BLOCK_W + tl.program_id(1).to(tl.int64)
     req = tl.load(idx_mapping_ptr + b).to(tl.int64)
     token = tl.load(draft_tokens_ptr + b * draft_tokens_stride + k)
     cols = tl.program_id(2).to(tl.int64) * BLOCK_V + tl.arange(0, BLOCK_V)
@@ -140,7 +140,6 @@ def extend_dspark_drafts(
     confidences: torch.Tensor,
     draft_logits: torch.Tensor | None,
     scratch: torch.Tensor,
-    one_hot: torch.Tensor,
     *,
     block_size: int,
     min_match: int,
@@ -148,6 +147,7 @@ def extend_dspark_drafts(
     max_depth: int,
     scan_block: int,
     max_model_len: int,
+    max_total_len: int,
 ) -> None:
     """Extend the batch-ordered drafts past DSpark's block, in place.
 
@@ -156,12 +156,16 @@ def extend_dspark_drafts(
     (int64) and `confidences` (fp32) are [>= B, K] with DSpark's block in the
     first `block_size` columns. `draft_logits` [max_num_reqs, K, vocab] gets
     one-hot rows for every slot after the block. `scratch` (int64)
-    [>= B, cdiv(max_model_len, scan_block)] and `one_hot` (int8) [>= B, K] are
-    work buffers.
+    [>= B, cdiv(max_model_len, scan_block)] is a work buffer.
+
+    `max_total_len`, a host-side upper bound on the batch's `total_len`, sizes
+    the scan: occurrences past it are not found.
     """
     num_reqs = idx_mapping.shape[0]
     num_steps = draft_tokens.shape[1]
-    num_scan_blocks = triton.cdiv(max_model_len, scan_block)
+    num_scan_blocks = min(
+        triton.cdiv(min(max_total_len, max_model_len), scan_block), scratch.shape[1]
+    )
     lp1 = max_model_len + 1
     _suffix_local_scan_kernel[(num_reqs, num_scan_blocks)](
         token_ids,
@@ -190,30 +194,28 @@ def extend_dspark_drafts(
         draft_tokens.stride(0),
         confidences,
         confidences.stride(0),
-        one_hot,
         min_match,
         confidence,
         BLOCK_W=block_size,
         K=num_steps,
         K_PO2=triton.next_power_of_2(num_steps),
-        NB_PO2=triton.next_power_of_2(num_scan_blocks),
+        REDUCE_CHUNK=_REDUCE_CHUNK,
         num_warps=4,
     )
     if draft_logits is None:
         return
     vocab_size = draft_logits.shape[-1]
     _one_hot_draft_logits_kernel[
-        (num_reqs, num_steps, triton.cdiv(vocab_size, _ONE_HOT_BLOCK))
+        (num_reqs, num_steps - block_size, triton.cdiv(vocab_size, _ONE_HOT_BLOCK))
     ](
         draft_logits,
         draft_logits.stride(0),
         draft_logits.stride(1),
         idx_mapping,
-        one_hot,
         draft_tokens,
         draft_tokens.stride(0),
         vocab_size,
-        K=num_steps,
+        BLOCK_W=block_size,
         BLOCK_V=_ONE_HOT_BLOCK,
         num_warps=4,
     )
@@ -245,9 +247,6 @@ class DSparkSuffixSpeculator(DSparkSpeculator):
             (self.max_num_reqs, triton.cdiv(max_model_len, self.scan_block)),
             dtype=torch.int64,
             device=device,
-        )
-        self.one_hot = torch.zeros(
-            (self.max_num_reqs, self.num_output_steps), dtype=torch.int8, device=device
         )
         if self.draft_watermarker is not None:
             raise ValueError("dspark_suffix_min_match does not support watermarking.")
@@ -318,6 +317,20 @@ class DSparkSuffixSpeculator(DSparkSpeculator):
         if dummy_run or num_speculative_tokens == 0:
             return drafts
         num_reqs = input_batch.num_reqs
+        # After this step's sampling, a request holds at most its prefill or
+        # its computed tokens, a full set of accepted drafts and a bonus token.
+        req_idx = input_batch.idx_mapping_np[:num_reqs]
+        max_total_len = (
+            int(
+                np.maximum(
+                    self.req_states.prefill_len.np[req_idx],
+                    self.req_states.num_computed_tokens_np[req_idx]
+                    + self.num_output_steps
+                    + 1,
+                ).max(initial=0)
+            )
+            + 1
+        )
         extend_dspark_drafts(
             self.req_states.all_token_ids.gpu,
             self.req_states.total_len.gpu,
@@ -327,12 +340,12 @@ class DSparkSuffixSpeculator(DSparkSpeculator):
             self.draft_token_confidence_probs,
             self.draft_logits.values if self.draft_logits is not None else None,
             self.scratch,
-            self.one_hot,
             block_size=self.num_speculative_steps,
             min_match=self.min_match,
             confidence=self.confidence,
             max_depth=self.max_depth,
             scan_block=self.scan_block,
             max_model_len=self.max_model_len,
+            max_total_len=max_total_len,
         )
         return drafts
