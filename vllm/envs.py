@@ -286,9 +286,6 @@ if TYPE_CHECKING:
     VLLM_ALLOW_CHUNKED_LOCAL_ATTN_WITH_HYBRID_KV_CACHE: bool = True
     VLLM_ENABLE_RESPONSES_API_STORE: bool = False
     VLLM_ENABLE_COHERE_API: bool = False
-    VLLM_PREFIX_TOKEN_CACHE_MB: int = 0
-    VLLM_PREFIX_TOKEN_CACHE_TTL_S: int = 1800
-    VLLM_PREFIX_TOKEN_STORE: str | None = None
     VLLM_ENGRAM_READ_THREADS: int = 8
     VLLM_HAS_FLASHINFER_CUBIN: bool = False
     VLLM_ROCM_FP8_MFMA_PAGE_ATTN: bool = False
@@ -2082,22 +2079,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ENABLE_COHERE_API": lambda: bool(
         int(os.getenv("VLLM_ENABLE_COHERE_API", "0"))
     ),
-    # Memory, in MiB, for the token ids of recent chat prompts, so a turn that
-    # repeats a previous prompt tokenizes only what it adds. For Hugging Face
-    # fast tokenizers whose added tokens can be cut at; others log why not.
-    # With more than one API server, the launcher holds it for all of them.
-    # Default off (0).
-    "VLLM_PREFIX_TOKEN_CACHE_MB": lambda: int(
-        os.getenv("VLLM_PREFIX_TOKEN_CACHE_MB", "0")
-    ),
-    # Seconds a prompt's token ids stay in that cache unused. Default 30 min.
-    # 0 or less keeps them until the memory budget needs the room.
-    "VLLM_PREFIX_TOKEN_CACHE_TTL_S": lambda: int(
-        os.getenv("VLLM_PREFIX_TOKEN_CACHE_TTL_S", "1800")
-    ),
-    # Set by the launcher for its API servers: the socket of the prefix token
-    # cache they share. Not for users to set.
-    "VLLM_PREFIX_TOKEN_STORE": lambda: os.getenv("VLLM_PREFIX_TOKEN_STORE"),
     # Concurrent direct reads of one DeepSeek-V4.1 Engram table from its file
     # when it is not in memory. One stream leaves most of a network
     # filesystem's throughput unused; 1 reads it in one stream.
@@ -2546,10 +2527,6 @@ def compile_factors() -> dict[str, object]:
         "VLLM_CACHE_ROOT",
         # Runtime memory-plan persistence; does not affect compiled graphs.
         "VLLM_ENABLE_STARTUP_PLAN",
-        # Frontend tokenization cache; does not affect compiled graphs.
-        "VLLM_PREFIX_TOKEN_CACHE_MB",
-        "VLLM_PREFIX_TOKEN_CACHE_TTL_S",
-        "VLLM_PREFIX_TOKEN_STORE",
         # How fast Engram tables load; does not affect compiled graphs.
         "VLLM_ENGRAM_READ_THREADS",
         # Location-only derived paths: where a cache/config directory lives

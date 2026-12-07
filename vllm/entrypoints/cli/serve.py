@@ -21,7 +21,6 @@ from vllm.entrypoints.launchers.dp_supervisor import run_dp_supervisor
 from vllm.entrypoints.launchers.launcher import create_server_socket
 from vllm.logger import init_logger
 from vllm.reasoning import ReasoningParserManager
-from vllm.tokenizers.prefix_token_cache import start_shared_prefix_token_store
 from vllm.usage.usage_lib import UsageContext
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm.utils.network_utils import get_tcp_uri
@@ -370,10 +369,6 @@ def run_multi_api_server(args: argparse.Namespace):
                 stats_update_address=stats_update_address,
             )
         else:
-            # After the engines start, which need none of it, and before the
-            # API servers, which inherit its socket's path.
-            if num_api_servers > 1:
-                start_shared_prefix_token_store()
             # Start API server(s).
             api_server_manager = APIServerProcessManager(
                 listen_address=listen_address,
