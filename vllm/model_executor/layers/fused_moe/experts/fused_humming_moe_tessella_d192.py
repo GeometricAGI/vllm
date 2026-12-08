@@ -14,6 +14,7 @@ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import *  # noqa: F401,F403
 from vllm.model_executor.layers.fused_moe.experts import fused_humming_moe_tkdsl as _v2
 from vllm.model_executor.layers.fused_moe.experts import fused_humming_moe_tkdsl_v3 as _v3
+from vllm.model_executor.layers.fused_moe.experts import int3_moe_paths
 
 K1, N1 = 5120, 4608
 I2 = 2304
@@ -757,6 +758,7 @@ def apply(self, output, hidden_states, w1, w2, topk_weights, topk_ids, activatio
         inter = torch.empty(m * TOPK * G2 * REC2, dtype=torch.int32, device=dev)
         xp = torch.empty(m * G1 * REC2, dtype=torch.int32, device=dev)
         osum = torch.empty(m, N2, dtype=torch.float32, device=dev)
+        int3_moe_paths.record("tessella-decode", m)
         moe_decode_d192(x, topk_ids, topk_weights, w1, self.quant_config.w1_scale, w2, self.quant_config.w2_scale,
                       cnt, rows, act, nact, gu, inter, osum, output, xp, m, nexp, _clamp_limit(self))
         return
