@@ -758,9 +758,9 @@ def apply(self, output, hidden_states, w1, w2, topk_weights, topk_ids, activatio
         inter = torch.empty(m * TOPK * G2 * REC2, dtype=torch.int32, device=dev)
         xp = torch.empty(m * G1 * REC2, dtype=torch.int32, device=dev)
         osum = torch.empty(m, N2, dtype=torch.float32, device=dev)
-        int3_moe_paths.record("tessella-decode", m)
         moe_decode_d192(x, topk_ids, topk_weights, w1, self.quant_config.w1_scale, w2, self.quant_config.w2_scale,
                       cnt, rows, act, nact, gu, inter, osum, output, xp, m, nexp, _clamp_limit(self))
+        int3_moe_paths.record("tessella-decode", m)
         return
     if m <= 128:
         _v3.apply(self, output, hidden_states, w1, w2, topk_weights, topk_ids, activation, global_num_experts,
