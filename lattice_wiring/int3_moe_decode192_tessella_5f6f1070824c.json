@@ -1,0 +1,9 @@
+{
+  "id": "int3-moe-decode192-tessella",
+  "key": "int3_moe_decode192_tessella_5f6f1070824c",
+  "kernel": "vllm/model_executor/layers/fused_moe/experts/fused_humming_moe_tessella_d192.py",
+  "task_file": "int3_moe_decode192_tessella_5f6f1070824c.py",
+  "layer": 1,
+  "kind": "module",
+  "gpu": "B300"
+}
