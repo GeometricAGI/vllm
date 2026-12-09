@@ -237,6 +237,7 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS: list[str] | None = None
     VLLM_FLASHINFER_ALLREDUCE_BACKEND: Literal["auto", "trtllm", "mnnvl"] = "auto"
     VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE: int = 394 * 1024 * 1024
+    VLLM_FLASHINFER_FP8KV_SPLIT_PREFILL: bool = False
     VLLM_FLASHINFER_MOE_A2A_LOW_PRECISION_COMBINE: bool = False
     VLLM_XGRAMMAR_CACHE_MB: int = 512
     VLLM_REGEX_COMPILATION_TIMEOUT_S: int = 5
@@ -1975,6 +1976,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Control the workspace buffer size for the FlashInfer backend.
     "VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE": lambda: int(
         os.getenv("VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE", str(394 * 1024 * 1024))
+    ),
+    # Run FlashInfer prefill attention over an fp8 KV cache in two passes on
+    # one GPU: the step's new tokens against their own bf16 keys and values
+    # (ragged, causal) and earlier chunks against the fp8 cache (paged),
+    # merged by log-sum-exp. fa2's fp8-KV prefill runs well below its bf16
+    # rate, and new tokens skip the fp8 round trip, which makes outputs depend
+    # on chunking and prefix-cache hits. Not for DCP, sinks, sliding windows,
+    # KV sharing or VLLM_BATCH_INVARIANT; decode is unchanged. Off by default.
+    # See docs/features/quantization/quantized_kvcache.md.
+    "VLLM_FLASHINFER_FP8KV_SPLIT_PREFILL": lambda: bool(
+        int(os.getenv("VLLM_FLASHINFER_FP8KV_SPLIT_PREFILL", "0"))
     ),
     # Transmit MoE all-to-all combine (expert-output) payloads in FP8 instead
     # of BF16, halving NVLink traffic on the combine leg. Only takes effect
