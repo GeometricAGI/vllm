@@ -2059,6 +2059,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             return
 
         assert isinstance(attn_metadata, GDNAttentionMetadata)
+        # Upstream tests call this on stand-in layers without the fork's flags.
+        deferred_commit = getattr(self, "gdn_deferred_commit", False)
+        compact_state = getattr(self, "gdn_compact_state", False)
 
         if (
             (self.use_replayssm or self.enable_packed_recurrent_decode)
@@ -2270,7 +2273,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # 2. Recurrent attention
 
         # 2.1: Process the multi-query part
-        if spec_sequence_masks is not None and self.gdn_deferred_commit:
+        if spec_sequence_masks is not None and deferred_commit:
             # slot[0] holds the state after the always-accepted token: write the
             # accepted state where this path reads it, slot[accepted - 1].
             num_spec = attn_metadata.num_spec_decodes
@@ -2278,7 +2281,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 spec_state_indices_tensor[:num_spec],  # type: ignore[index]
                 num_accepted_tokens[:num_spec],  # type: ignore[index]
                 ssm_state,
-                in_place=self.gdn_compact_state,
+                in_place=compact_state,
             )
         if spec_sequence_masks is not None:
             core_attn_out_spec, last_recurrent_state = (
@@ -2300,13 +2303,13 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     # Compact: the accepted state was materialized into slot[0],
                     # which the kernel reads when given no accepted counts.
                     num_accepted_tokens=(
-                        None if self.gdn_compact_state else num_accepted_tokens
+                        None if compact_state else num_accepted_tokens
                     ),
                     use_qk_l2norm_in_kernel=True,
                     beta_scale=self.beta_scale,
                 )
             )
-            if self.gdn_deferred_commit:
+            if deferred_commit:
                 # Back to the deferred layout: this window's drafts into slot[1].
                 num_spec = attn_metadata.num_spec_decodes
                 gdn_deferred_commit.save_drafts(
@@ -2908,7 +2911,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         num_requests = attn_metadata.num_spec_decodes
         decode = (
             gdn_deferred_commit.decode
-            if self.gdn_deferred_commit
+            if getattr(self, "gdn_deferred_commit", False)
             else fused_mtp_decode_impl()
         )
         decode(
