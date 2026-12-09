@@ -67,6 +67,49 @@ vllm serve XiaomiMiMo/MiMo-7B-Base \
     --speculative-config '{"method":"mtp","num_speculative_tokens":1}'
 ```
 
+## Gated DeltaNet Models: Deferred State Commit
+
+Hybrid models with Gated DeltaNet linear attention (Qwen3-Next, Qwen3.5 and
+later hybrids) keep a float32 recurrent state per request. During MTP
+verification the fused decode kernel stores that state after every verify
+token, one slot per position, so the next step can resume from whichever token
+was the last accepted one. With `num_speculative_tokens: 3` that is four full
+state writes per request per step, and on bandwidth-bound GPUs those writes
+dominate the decode kernel.
+
+`VLLM_GDN_DEFERRED_STATE_COMMIT=1` changes this: the state is stored once, after
+the first verify token (always accepted), and the drafts' inputs are kept
+instead; the next step replays the accepted drafts before its own tokens. The
+result is bit-exact with the fused kernel.
+
+```bash
+VLLM_GDN_DEFERRED_STATE_COMMIT=1 vllm serve <qwen3.x-hybrid-checkpoint> \
+    --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
+    --no-enable-prefix-caching
+```
+
+Requirements, checked at startup (the server refuses to start otherwise):
+
+- A float32 recurrent state (the default; a bfloat16 state cannot be replayed
+  bit-exactly).
+- At most 4 speculative tokens.
+- The fused CUDA GDN decode kernel (`VLLM_GDN_DECODE_KERNEL=cuda`, the
+  default).
+- Prefix caching off: Mamba "align" mode reads the per-position state slots
+  that deferred commit no longer writes.
+- A CUDA GPU. The kernels are compiled from source on first start with
+  `torch.utils.cpp_extension.load_inline`, so the runtime environment needs
+  `nvcc` and the CUDA headers. The build is cached in
+  `VLLM_GDN_DEFERRED_COMMIT_BUILD_DIR` (default
+  `~/.cache/vllm/gdn_deferred_commit`); mount or persist that directory to
+  skip the compile on later starts.
+
+Where it helps: GPUs where the state writes are the bottleneck. On an RTX PRO
+6000 (sm_120) with Qwen3.8-27B and MTP 3 the GDN decode kernel went from 544 to
+227 µs, and end-to-end throughput rose 8% on 10:1 input:output traffic and 5%
+on 16:1. On B300 (sm_100) and H200 (sm_90) it is bit-exact but gives no
+meaningful gain (0–2%), so leave it off there. It is off by default.
+
 ## Notes
 
 - MTP only works for model families that support MTP in vLLM.
