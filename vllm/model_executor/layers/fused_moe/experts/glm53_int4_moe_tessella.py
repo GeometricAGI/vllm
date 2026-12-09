@@ -1414,7 +1414,7 @@ def sum_kernel_unused(y, ids, out, m):
 
 
 # ---------------------------------------------------------------------------------------------
-# Large-m path (m > DECODE_MAX): tcgen05 grouped GEMMs. Weights are the M=128 operand, decoded
+# Large-m path (BIG_MIN <= m <= BIG_MAX): tcgen05 grouped GEMMs. Weights are the M=128 operand, decoded
 # once per (expert, column tile, chunk of up to BN tokens) into swizzled shared memory; the
 # chunk's tokens are the N=BN operand, gathered with cp.async.
 # ---------------------------------------------------------------------------------------------
@@ -2185,6 +2185,9 @@ KERNELS = {
 }
 DECODE_MAX = 128
 BIG_MIN = 700  # tcgen05 beats Marlin from about m650 up (m600 0.99x, m828 1.06x)
+# bprep_kernel's chunk table holds BM_LST - BM_CH = 640 (expert, chunk) entries, and a step can need
+# E + (TOPK * m - E) // BN of them: 542 at 8,192 tokens, 574 at 9,216, 641 from 11,332. Larger steps take Marlin.
+BIG_MAX = 11264
 ROUNDED_MAX = 8  # below this, gate/up rounds weights to bf16 like Marlin (m1 margin)
 
 
@@ -2248,7 +2251,7 @@ def apply(
         return
 
     if (
-        m >= BIG_MIN
+        BIG_MIN <= m <= BIG_MAX
         and expert_map is None
         and not apply_router_weight_on_input
         and self._lora_context is None
