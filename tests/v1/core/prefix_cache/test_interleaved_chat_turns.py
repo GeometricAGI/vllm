@@ -15,20 +15,18 @@ from collections import deque
 import pytest
 import torch
 
+from tests.v1.core.utils import new_kv_cache_group
 from vllm.config import CacheConfig, ModelConfig, SchedulerConfig, VllmConfig
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
-from vllm.v1.kv_cache_interface import (
-    CircularBufferSpec,
-    FullAttentionSpec,
-    KVCacheConfig,
-    KVCacheGroupSpec,
-    MambaSpec,
-    SlidingWindowSpec,
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    MambaManager,
+    SlidingWindowManager,
 )
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, MambaSpec
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
@@ -78,7 +76,7 @@ def _create_scheduler(num_blocks: int) -> Scheduler:
         cache_config=CacheConfig(
             block_size=BLOCK_SIZE,
             enable_prefix_caching=True,
-            mamba_cache_mode="align",
+            prefix_match_unit=HASH_UNIT,
         ),
     )
     vllm_config.cache_config.num_gpu_blocks = num_blocks
@@ -86,55 +84,56 @@ def _create_scheduler(num_blocks: int) -> Scheduler:
         num_blocks=num_blocks,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(
+            new_kv_cache_group(
                 ["full"],
-                FullAttentionSpec(
+                AttentionSpec(
                     block_size=BLOCK_SIZE,
                     num_kv_heads=1,
                     head_size=1,
                     dtype=torch.float32,
                 ),
             ),
-            KVCacheGroupSpec(
+            new_kv_cache_group(
                 ["mamba"],
                 MambaSpec(
                     block_size=BLOCK_SIZE,
                     shapes=((1, 1),),
                     dtypes=(torch.float32,),
-                    mamba_cache_mode="align",
+                ),
+                MambaManager.config(
+                    enable_prefix_caching=True,
                     num_speculative_blocks=NUM_SPECULATIVE_BLOCKS,
                 ),
             ),
-            KVCacheGroupSpec(
+            new_kv_cache_group(
                 ["swa_draft"],
-                SlidingWindowSpec(
+                AttentionSpec(
                     block_size=BLOCK_SIZE,
                     num_kv_heads=1,
                     head_size=1,
                     dtype=torch.float32,
-                    sliding_window=4 * HASH_UNIT,
                 ),
-                is_eagle_group=True,
+                SlidingWindowManager.config(sliding_window=4 * HASH_UNIT),
             ),
-            KVCacheGroupSpec(
+            new_kv_cache_group(
                 ["ring"],
-                CircularBufferSpec(
+                AttentionSpec(
                     block_size=2,
                     num_kv_heads=1,
                     head_size=1,
                     dtype=torch.float32,
                 ),
+                CircularBufferManager.config(),
             ),
         ],
     )
-    register_all_kvcache_specs(vllm_config)
     scheduler = Scheduler(
         vllm_config=vllm_config,
         kv_cache_config=kv_cache_config,
         structured_output_manager=StructuredOutputManager(vllm_config),
         block_size=BLOCK_SIZE,
         hash_block_size=HASH_UNIT,
-        log_stats=True,
+        collect_stats=True,
     )
     assert scheduler.kv_cache_manager.coordinator.enable_partial_hash_hits
     assert scheduler.mamba_partial_cache_hit
