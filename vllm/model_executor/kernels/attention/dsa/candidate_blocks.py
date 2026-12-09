@@ -271,3 +271,117 @@ def apply_candidate_mask(
         row_repeat,
         1024,
     )
+
+
+# Programs along the column axis of the strided mask grid. The kernel above
+# launches one program per 1024-column tile, 1024 of them per row at
+# max_model_len 1048576, and sanitizes the whole width; this is a fixed count
+# that strides instead. Measured on gfx950, where it was introduced.
+MASK_GRID_COLS = 128
+# Columns each program handles per iteration. Work stops at the tile boundary
+# containing a row's end rather than at the end itself; the overshoot is
+# masked the same way the shared kernel masks it, so it costs a tile and
+# changes nothing.
+MASK_TILE = 1024
+
+
+@triton.jit(do_not_specialize=["width", "nblocks"])
+def _mask_candidates_strided_kernel(
+    logits,
+    starts,
+    ends,
+    flags,
+    stride_row,
+    stride_col,
+    stride_start,
+    stride_end,
+    width,
+    nblocks,
+    BLOCK_SIZE: tl.constexpr,
+    HAS_STARTS: tl.constexpr,
+    ROW_REPEAT: tl.constexpr,
+    TILE: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    start = tl.load(starts + row // ROW_REPEAT * stride_start) if HAS_STARTS else 0
+    end = tl.load(ends + row // ROW_REPEAT * stride_end)
+    edge = tl.load(flags + row * (nblocks + 1) + nblocks)
+    step = tl.num_programs(1) * TILE
+    tile_start = tl.program_id(1) * TILE
+    # The shared kernel also sanitizes columns at or past `end`. No caller of
+    # this kernel reads them: the decode top-k backends it is used with
+    # (persistent, cooperative, flashinfer, aiter, per_row) bound their scan by
+    # the same row lengths. deep_select does not on a row holding a NaN, so its
+    # callers keep the shared kernel (see _decode_candidate_mask in
+    # sparse_attn_indexer.py). Stopping at `end` is what makes the cost track
+    # the live context rather than max_model_len.
+    while tile_start < end:
+        cols = tile_start + tl.arange(0, TILE)
+        valid = (cols >= start) & (cols < end) & (cols < width)
+        block = (cols - start) // BLOCK_SIZE
+        keep = tl.load(flags + row * (nblocks + 1) + block, valid, other=0)
+        keep = (keep != 0) | ((cols == width - 1) & (edge != 0))
+        tl.store(
+            logits + row * stride_row + cols * stride_col,
+            -float("inf"),
+            (cols < width) & ~(valid & keep),
+        )
+        tile_start += step
+
+
+def apply_candidate_mask_strided(
+    logits: torch.Tensor,
+    row_ks: torch.Tensor | None,
+    row_ke: torch.Tensor,
+    candidate_blocks: torch.Tensor,
+    block_size: int,
+    row_repeat: int = 1,
+) -> None:
+    """``apply_candidate_mask`` for decode logits sized to ``max_model_len``.
+
+    Same masking over ``[0, end)``, but columns at or past each row's end are
+    left untouched and the grid is a fixed program count rather than one
+    program per tile of the width, so the cost tracks the live context. Only
+    sound where every consumer bounds its scan by the same row ends, as the
+    decode top-k does; the prefill chunks keep ``apply_candidate_mask``.
+
+    The grid comes from tensor shapes only, so a FULL CUDA graph capture stays
+    valid as the ends change between replays.
+    """
+    assert logits.is_cuda
+    rows, width = logits.shape
+    if not rows or not width:
+        return
+    nblocks = triton.cdiv(width, block_size)
+    flags = torch.empty((rows, nblocks + 1), device=logits.device, dtype=torch.uint8)
+    start_stride = row_ks.stride(0) if row_ks is not None else 0
+    _candidate_flags_kernel[(rows,)](
+        candidate_blocks,
+        row_ks,
+        flags,
+        *candidate_blocks.stride(),
+        start_stride,
+        width,
+        nblocks,
+        block_size,
+        candidate_blocks.shape[1],
+        row_ks is not None,
+        row_repeat,
+    )
+    # The min keeps narrow widths from launching programs that only fall through.
+    grid_cols = min(MASK_GRID_COLS, triton.cdiv(width, MASK_TILE))
+    _mask_candidates_strided_kernel[(rows, grid_cols)](
+        logits,
+        row_ks,
+        row_ke,
+        flags,
+        *logits.stride(),
+        start_stride,
+        row_ke.stride(0),
+        width,
+        nblocks,
+        block_size,
+        row_ks is not None,
+        row_repeat,
+        MASK_TILE,
+    )
