@@ -232,9 +232,15 @@ class AdaptiveVerificationManager:
         num_bonus_tokens: int,
         max_total_logits: int,
         copy_admitted_drafts_to_host: bool = False,
+        num_initial_drafts: int | None = None,
     ):
         self.req_states = req_states
         self.num_speculative_steps = req_states.num_speculative_steps
+        # A new request has no confidences yet: its first budgets assume the
+        # first `num_initial_drafts` drafts survive and the rest are rejected.
+        self._initial_confidences = np.zeros(self.num_speculative_steps, np.float32)
+        num_initial_drafts = num_initial_drafts or self.num_speculative_steps
+        self._initial_confidences[:num_initial_drafts] = 1.0
         device = req_states.device
         self._copy_stream = new_d2h_stream(device)
 
@@ -287,7 +293,10 @@ class AdaptiveVerificationManager:
         self._pending_resets: list[int] = []
         self._stale_idx = 0
         for slot in self._stale_confidences:
-            slot.np.fill(1.0)
+            slot.np[:] = self._initial_confidences
+        self._initial_confidences_gpu = torch.from_numpy(self._initial_confidences).to(
+            device
+        )
 
     def warmup_budget_kernel(self) -> None:
         """JIT the draft-budget kernel so the first binding step doesn't compile."""
@@ -298,9 +307,9 @@ class AdaptiveVerificationManager:
         )
 
     def add_request(self, req_idx: int) -> None:
-        self._stale_confidences[self._stale_idx].np[req_idx].fill(1.0)
+        self._stale_confidences[self._stale_idx].np[req_idx] = self._initial_confidences
         self._pending_resets.append(req_idx)
-        self._confidence_probs[req_idx].fill_(1.0)
+        self._confidence_probs[req_idx].copy_(self._initial_confidences_gpu)
 
     def batches_to_profile(self, capture_sizes: list[int]) -> Iterator[dict[str, int]]:
         """Dummy-run kwargs whose step timings seed the cost tables.
@@ -380,7 +389,9 @@ class AdaptiveVerificationManager:
         with gpu_sync_allowed():
             self._copy_events[ready_idx].synchronize()
         if self._pending_resets:
-            self._stale_confidences[ready_idx].np[self._pending_resets] = 1.0
+            self._stale_confidences[ready_idx].np[self._pending_resets] = (
+                self._initial_confidences
+            )
             self._pending_resets.clear()
         # Last step's copy has landed: budgets read it, this step overwrites the
         # slot they were reading before.
@@ -594,6 +605,7 @@ def maybe_create_adaptive_verification_manager(
     target_layer_names: set[str] | None = None,
     additional_attn_cg_support: tuple[AttentionCGSupport, str | None] | None = None,
     copy_admitted_drafts_to_host: bool = False,
+    num_initial_drafts: int | None = None,
 ) -> AdaptiveVerificationManager | None:
     if not enable_adaptive_verification:
         return None
@@ -643,4 +655,5 @@ def maybe_create_adaptive_verification_manager(
         num_bonus_tokens,
         max_total_logits=max_total_logits,
         copy_admitted_drafts_to_host=copy_admitted_drafts_to_host,
+        num_initial_drafts=num_initial_drafts,
     )

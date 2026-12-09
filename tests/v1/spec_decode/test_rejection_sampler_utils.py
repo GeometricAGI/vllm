@@ -649,6 +649,49 @@ def test_stochastic_rejection_sample(
         )
 
 
+@pytest.mark.parametrize("draft_token", ["likely", "unlikely"])
+@pytest.mark.parametrize("num_speculative_steps", [1, 3])
+def test_one_hot_draft_logits_keep_the_target_distribution(
+    draft_token: str, num_speculative_steps: int
+):
+    """A draft that is not the draft model's own sample (e.g. a token copied
+    from the request's history) is verified against a one-hot draft
+    distribution: it is accepted with the target's probability of it, and
+    every position still follows the target distribution."""
+    torch.manual_seed(0)
+    device = "cuda"
+    num_trials = 10 * VOCAB_SIZE
+    target_logits_1d = torch.randn(VOCAB_SIZE, device=device, dtype=torch.float32)
+    target_probs = torch.softmax(target_logits_1d, dim=0)
+    token = int(
+        target_probs.argmax() if draft_token == "likely" else target_probs.argmin()
+    )
+    draft_logits_1d = torch.full(
+        (VOCAB_SIZE,), float("-inf"), device=device, dtype=torch.bfloat16
+    )
+    draft_logits_1d[token] = 0.0
+
+    inputs = _build_rejection_sample_inputs(
+        target_logits_1d,
+        draft_logits_1d,
+        num_speculative_steps,
+        temperature=1.0,
+        num_trials=num_trials,
+    )
+    sampled, num_sampled = _rejection_sample(
+        **inputs, num_speculative_steps=num_speculative_steps
+    )
+
+    accept_rate = (num_sampled >= 2).float().mean().item()
+    p = target_probs[token].item()
+    assert abs(accept_rate - p) < 5 * math.sqrt(p * (1 - p) / num_trials) + 1e-4
+    for pos in range(num_speculative_steps + 1):
+        accepted_mask = num_sampled >= pos + 1
+        _assert_distribution_match(
+            sampled[accepted_mask, pos], target_probs, device, label=f"position {pos}"
+        )
+
+
 # The test above spreads its samples too thin to resolve a small distributional
 # bias: VOCAB_SIZE bins over 10 * VOCAB_SIZE trials is ~10 samples per bin.
 # Sixteen bins over 200K trials is ~12K per bin, which resolves a few percent.

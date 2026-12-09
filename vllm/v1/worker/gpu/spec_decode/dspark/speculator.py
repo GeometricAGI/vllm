@@ -287,10 +287,10 @@ class DSparkSpeculator(DFlashSpeculator):
             self.input_buffers.input_ids[self._anchor_idx[:num_reqs]],
             self.sample_idx_mapping[:num_sample].view(num_reqs, n_spec),
             self.sample_pos[:num_sample].view(num_reqs, n_spec),
-            self.draft_tokens[:num_reqs],
+            self.draft_tokens[:num_reqs, :n_spec],
         )
         if confidence is not None:
-            self.draft_token_confidence_probs[:num_reqs] = confidence
+            self.draft_token_confidence_probs[:num_reqs, :n_spec] = confidence
 
     def _sample_markov_chain(
         self,
@@ -407,9 +407,9 @@ class DSparkSpeculator(DFlashSpeculator):
 
         # Write the output draft tokens and confidences.
         packed = gathered[gathered_src_idxs]
-        self.draft_tokens[:num_reqs] = packed[:, :n_spec]
+        self.draft_tokens[:num_reqs, :n_spec] = packed[:, :n_spec]
         if confidence is not None:
-            self.draft_token_confidence_probs[:num_reqs] = (
+            self.draft_token_confidence_probs[:num_reqs, :n_spec] = (
                 packed[:, n_spec:].int().view(torch.float32)
             )
 
@@ -460,7 +460,7 @@ class DSparkSpeculator(DFlashSpeculator):
                 sample_hidden,
                 torch.stack(confidence_markov_embeds, dim=1).flatten(0, 1),
             )
-            self.draft_token_confidence_probs[:num_reqs] = confidence.view(
+            self.draft_token_confidence_probs[:num_reqs, :n_spec] = confidence.view(
                 num_reqs, n_spec
             )
 

@@ -70,6 +70,41 @@ def _bucket(hv, NUM_BUCKETS: tl.constexpr):
 
 
 @triton.jit
+def _scan_chunk(
+    row,
+    seq_len,
+    num_sampled,
+    blk,
+    Lp1,
+    MAX_DEPTH: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Best match_len * Lp1 + end_pos over the BLOCK candidate ends of chunk
+    `blk`, or 0. end_pos is the exclusive end of an earlier occurrence of the
+    request's suffix in its own history; the draft continues from end_pos.
+    Longer matches win, then later positions."""
+    pos = blk * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    active = (pos >= 1) & (pos < seq_len) & (num_sampled > 0)
+    match_len = tl.zeros([BLOCK], dtype=tl.int64)
+    t = tl.full((), 0, tl.int32)
+    # Stop once no candidate still matches: most fail at the first token.
+    any_active = tl.max(active.to(tl.int32), axis=0) > 0
+    while any_active & (t < MAX_DEPTH):
+        # Request token t back from its end (newest first).
+        tail_pos = seq_len - 1 - t
+        tail_tok = tl.load(row + tail_pos, mask=tail_pos >= 0, other=-2)
+        src_pos = pos - 1 - t
+        ok = active & (src_pos >= 0) & (tail_pos >= 0)
+        tok = tl.load(row + src_pos, mask=ok, other=-1)
+        active = ok & (tok == tail_tok)
+        match_len += active.to(tl.int64)
+        t += 1
+        any_active = tl.max(active.to(tl.int32), axis=0) > 0
+    score = tl.where(match_len > 0, match_len * Lp1 + pos, 0)
+    return tl.max(score, axis=0)
+
+
+@triton.jit
 def _suffix_local_scan_kernel(
     token_ids_ptr,  # *int32  [max_num_reqs, token_ids_stride]
     token_ids_stride,
@@ -82,12 +117,8 @@ def _suffix_local_scan_kernel(
     MAX_DEPTH: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    """Per (request, block): best (match_len, end_pos) packed into one int64.
-
-    end_pos is the exclusive end of an earlier occurrence of the request's
-    suffix in its own history; the draft continues from end_pos. Longer
-    matches win, then later positions.
-    """
+    """Per (request, block): best (match_len, end_pos) packed into one int64,
+    see `_scan_chunk`."""
     b = tl.program_id(0).to(tl.int64)
     blk = tl.program_id(1).to(tl.int64)
     req = tl.load(idx_mapping_ptr + b).to(tl.int64)
@@ -100,22 +131,8 @@ def _suffix_local_scan_kernel(
     if blk * BLOCK >= seq_len:
         tl.store(scratch_ptr + scratch_off, tl.zeros((), tl.int64))
         return
-
-    pos = blk * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
-    active = (pos >= 1) & (pos < seq_len) & (num_sampled > 0)
-    match_len = tl.zeros([BLOCK], dtype=tl.int64)
-    for t in range(MAX_DEPTH):
-        # Request token t back from its end (newest first).
-        tail_pos = seq_len - 1 - t
-        tail_tok = tl.load(row + tail_pos, mask=tail_pos >= 0, other=-2)
-        src_pos = pos - 1 - t
-        ok = active & (src_pos >= 0) & (tail_pos >= 0)
-        tok = tl.load(row + src_pos, mask=ok, other=-1)
-        active = ok & (tok == tail_tok)
-        match_len += active.to(tl.int64)
-
-    score = tl.where(match_len > 0, match_len * Lp1 + pos, 0)
-    tl.store(scratch_ptr + scratch_off, tl.max(score, axis=0))
+    best = _scan_chunk(row, seq_len, num_sampled, blk, Lp1, MAX_DEPTH, BLOCK)
+    tl.store(scratch_ptr + scratch_off, best)
 
 
 @triton.jit

@@ -15,6 +15,16 @@ from vllm.v1.worker.gpu.spec_decode.eagle.config import (
 
 if TYPE_CHECKING:
     from vllm.config import ParallelConfig, SpeculativeConfig
+    from vllm.v1.worker.gpu.spec_decode.speculator_config import SpeculatorConfig
+
+
+def dspark_block_size(spec: "SpeculativeConfig") -> int | None:
+    """The draft model's trained block width, if its config declares one."""
+    hf_config = spec.draft_model_config.hf_config
+    block_size = getattr(hf_config, "block_size", None)
+    if block_size is None:
+        block_size = getattr(hf_config, "dspark_block_size", None)
+    return block_size
 
 
 class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
@@ -22,7 +32,14 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
     speculator_class = (
         "vllm.v1.worker.gpu.spec_decode.dspark.speculator.DSparkSpeculator"
     )
-    supported_options = frozenset({"dspark_draft_topk", "draft_lm_head_quantization"})
+    supported_options = frozenset(
+        {
+            "dspark_draft_topk",
+            "draft_lm_head_quantization",
+            "dspark_suffix_min_match",
+            "dspark_suffix_confidence",
+        }
+    )
     uses_separate_workspace_lane = True
     # DSpark predicts acceptance with its own confidence head.
     adaptive_verification_uses_draft_logits = False
@@ -32,6 +49,19 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
     def matches(cls, spec: "SpeculativeConfig") -> bool:
         # e.g. deepseek-ai/dspark_qwen3_8b_block7
         return "dspark" in spec.draft_model_config.model.lower()
+
+    @classmethod
+    def specialize(cls, spec: "SpeculativeConfig") -> type["SpeculatorConfig"]:
+        if spec.dspark_suffix_min_match is None or issubclass(
+            cls, DSparkSuffixSpeculatorConfig
+        ):
+            return cls
+        if cls is not DSparkSpeculatorConfig:
+            # The suffix config extends DSpark's own, not this subclass.
+            raise ValueError(
+                f"dspark_suffix_min_match is not supported by {cls.__name__}."
+            )
+        return DSparkSuffixSpeculatorConfig
 
     @classmethod
     def default_model(cls, spec: "SpeculativeConfig") -> str | None:
@@ -78,14 +108,15 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
     def resolve_num_speculative_tokens(cls, spec: "SpeculativeConfig") -> None:
         if spec.num_speculative_tokens is None:
             # DSpark's parallel width is independent of MTP stages.
-            hf_config = spec.draft_model_config.hf_config
-            block_size = getattr(hf_config, "block_size", None)
-            if block_size is None:
-                block_size = getattr(hf_config, "dspark_block_size", None)
-            spec.num_speculative_tokens = block_size
+            spec.num_speculative_tokens = dspark_block_size(spec)
 
     @classmethod
     def apply_options(cls, spec: "SpeculativeConfig") -> None:
+        if (
+            spec.dspark_suffix_confidence is not None
+            and spec.dspark_suffix_min_match is None
+        ):
+            raise ValueError("dspark_suffix_confidence needs dspark_suffix_min_match.")
         draft = spec.draft_model_config
         hf_config = draft.hf_config
         dspark_draft_topk = spec.dspark_draft_topk
@@ -152,3 +183,50 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
                 f"DCP={dcp_size}, PCP={pcp_size}."
             )
         return super().pcp_unsupported_reason(parallel_config)
+
+
+class DSparkSuffixSpeculatorConfig(DSparkSpeculatorConfig):
+    """DSpark whose drafts a request's own token history can extend past the
+    draft model's block (`dspark_suffix_min_match`)."""
+
+    speculator_class = (
+        "vllm.v1.worker.gpu.spec_decode.dspark.suffix_extension.DSparkSuffixSpeculator"
+    )
+    # Every draft step scans each request's whole token history.
+    prefer_dense_token_history = True
+
+    @property
+    def num_lookahead_tokens(self) -> int:
+        # The draft model writes KV for its block only; the slots copied after
+        # it are verified by the target, which the scheduler already reserves.
+        block_size = dspark_block_size(self.spec_config)
+        assert block_size is not None
+        hf_config = self.spec_config.draft_model_config.hf_config
+        if getattr(hf_config, "sample_from_anchor", True):
+            return block_size
+        return block_size + 1
+
+    @classmethod
+    def apply_options(cls, spec: "SpeculativeConfig") -> None:
+        super().apply_options(spec)
+        block_size = dspark_block_size(spec)
+        if block_size is None or spec.num_speculative_tokens <= block_size:
+            raise ValueError(
+                "dspark_suffix_min_match needs num_speculative_tokens above the "
+                f"DSpark block size ({block_size}); got "
+                f"{spec.num_speculative_tokens}."
+            )
+        if not spec.enable_adaptive_verification:
+            # Without it every request verifies all num_speculative_tokens.
+            raise ValueError(
+                "dspark_suffix_min_match requires enable_adaptive_verification."
+            )
+        if spec.num_speculative_tokens_per_batch_size is not None:
+            raise ValueError(
+                "dspark_suffix_min_match does not support "
+                "num_speculative_tokens_per_batch_size."
+            )
+        if spec.dspark_draft_topk is not None:
+            raise ValueError(
+                "dspark_suffix_min_match does not support dspark_draft_topk."
+            )

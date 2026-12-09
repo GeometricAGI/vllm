@@ -57,3 +57,28 @@ llm = LLM(
 
 !!! tip "Use adaptive verification at higher concurrency"
     Verifying every draft slot costs compute once the GPU is no longer memory-bound, so without trimming suffix decoding can be slower than no speculation at high concurrency. With [adaptive verification](adaptive_verification.md), the speculator reports a per-slot acceptance estimate (learned online by draft source, match length and position) and the scheduler verifies only the slots worth their cost. It requires full CUDA graphs and an attention backend that replays variable-length decode batches (for example `TRITON_ATTN`, or FlashAttention 3).
+
+## Extending DSpark drafts from the request's history
+
+A DSpark drafter proposes a fixed block of tokens, set by its checkpoint. In spans that repeat earlier text, such as tool calls that quote a file or an earlier argument, the target often accepts the whole block, so a longer draft would be accepted too. Setting `dspark_suffix_min_match` lets those requests draft up to `num_speculative_tokens` tokens:
+
+```bash
+vllm serve <target-model> \
+  --speculative-config '{
+    "method": "dspark",
+    "model": "<dspark-checkpoint>",
+    "num_speculative_tokens": 16,
+    "enable_adaptive_verification": true,
+    "draft_sample_method": "probabilistic",
+    "dspark_suffix_min_match": 8
+  }'
+```
+
+- Each step, the drafter proposes its block. Then each request's latest tokens are matched against the request's own prompt and output, without the corpus: the longest match wins, measured up to 16 tokens (or `dspark_suffix_min_match`, if larger), and among equal matches the latest.
+- A request is extended when its match is at least `dspark_suffix_min_match` tokens long and the tokens that followed the earlier occurrence begin with the drafter's whole block. The drafts after the block are the tokens that followed.
+- Copied drafts carry the acceptance estimate `dspark_suffix_confidence`. The slots after them, and every slot after the block of a request that isn't extended, carry `0`, so [adaptive verification](adaptive_verification.md) verifies only the slots worth their cost.
+- Every draft after the block gets a one-hot draft distribution, so probabilistic rejection sampling keeps the target's output distribution.
+
+No match or copied history is kept from one step to the next, or shared between requests, so a request's drafts depend only on its own tokens. Two small per-slot buffers do persist on the GPU and are overwritten each step: the number of tokens each request sampled, and the token id each draft slot's one-hot distribution currently marks.
+
+It needs `num_speculative_tokens` larger than the block, a checkpoint with a confidence head, and adaptive verification. It doesn't support `num_speculative_tokens_per_batch_size`, `dspark_draft_topk`, watermarking, batch-sharded draft sampling or a fused Markov sampler.

@@ -18,6 +18,7 @@ from vllm.config.utils import hash_config
 from vllm.model_executor.models.registry import ModelRegistry
 from vllm.v1.worker.gpu.spec_decode import init_speculator
 from vllm.v1.worker.gpu.spec_decode import speculator_config as speculator_config_module
+from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.ngram.config import NgramGPUSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.speculator import BaseSpeculator
 from vllm.v1.worker.gpu.spec_decode.speculator_config import SpeculatorConfig
@@ -248,6 +249,7 @@ def _checkpoint_spec(
         ),
         use_gemma4_mtp=lambda: False,
         use_multi_module_mtp=lambda: False,
+        dspark_suffix_min_match=None,
     )
 
 
@@ -299,23 +301,42 @@ def test_resolve_checkpoint_config_class_rejects_mismatch(
 
 
 @pytest.mark.parametrize(
-    ("method", "declared", "multi_module", "expected"),
+    ("method", "declared", "multi_module", "suffix_min_match", "expected"),
     [
-        ("dflash", None, False, "DFlashSpeculatorConfig"),
-        ("dflash", _LILICORR, False, "LiLiCorrSpeculatorConfig"),
+        ("dflash", None, False, None, "DFlashSpeculatorConfig"),
+        ("dflash", _LILICORR, False, None, "LiLiCorrSpeculatorConfig"),
         # A declared config of another speculator than configured is ignored.
-        ("eagle", _DSPARK, False, "EagleSpeculatorConfig"),
-        ("mtp", _GEMMA4_MTP, False, "Gemma4MTPSpeculatorConfig"),
-        ("mtp", None, True, "MultiModuleMTPSpeculatorConfig"),
+        ("eagle", _DSPARK, False, None, "EagleSpeculatorConfig"),
+        ("mtp", _GEMMA4_MTP, False, None, "Gemma4MTPSpeculatorConfig"),
+        ("mtp", None, True, None, "MultiModuleMTPSpeculatorConfig"),
+        # A declared config keeps only specializations that refine it.
+        ("mtp", _GEMMA4_MTP, True, None, "Gemma4MTPSpeculatorConfig"),
+        ("dspark", None, False, 8, "DSparkSuffixSpeculatorConfig"),
+        ("dspark", _DSPARK, False, None, "DSparkSpeculatorConfig"),
+        ("dspark", _DSPARK, False, 8, "DSparkSuffixSpeculatorConfig"),
     ],
 )
-def test_speculator_config_selection(method, declared, multi_module, expected):
+def test_speculator_config_selection(
+    method, declared, multi_module, suffix_min_match, expected
+):
     spec = _checkpoint_spec(method, "org/draft", declared)
     spec.use_multi_module_mtp = lambda: multi_module
+    spec.dspark_suffix_min_match = suffix_min_match
 
     config_cls = speculator_config_module.get_speculator_config_class(spec)
 
     assert config_cls.__name__ == expected
+
+
+def test_dspark_suffix_rejects_a_dspark_subclass():
+    class OwnDSparkConfig(DSparkSpeculatorConfig):
+        pass
+
+    spec = _checkpoint_spec("dspark", "org/draft")
+    spec.dspark_suffix_min_match = 8
+
+    with pytest.raises(ValueError, match="not supported by OwnDSparkConfig"):
+        OwnDSparkConfig.specialize(spec)
 
 
 @pytest.mark.parametrize(

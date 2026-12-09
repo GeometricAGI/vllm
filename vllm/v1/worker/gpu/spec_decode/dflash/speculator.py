@@ -388,7 +388,7 @@ class DFlashSpeculator(DraftModelSpeculator):
             self.draft_logits,
             num_steps=self.num_speculative_steps,
         )
-        self.draft_tokens[:num_reqs] = draft_tokens.view(
+        self.draft_tokens[:num_reqs, : self.num_speculative_steps] = draft_tokens.view(
             num_reqs, self.num_speculative_steps
         )
 

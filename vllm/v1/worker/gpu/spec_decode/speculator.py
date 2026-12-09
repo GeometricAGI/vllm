@@ -168,8 +168,11 @@ class DraftModelSpeculator(BaseSpeculator):
         assert vllm_config.speculative_config is not None
         self.speculative_config = vllm_config.speculative_config
         self.method = self.speculative_config.method
-        self.num_speculative_steps = self.speculative_config.num_speculative_tokens
         self.draft_model_config = self.speculative_config.draft_model_config
+        # Drafts per request that the model runner verifies, and the steps the
+        # draft model itself proposes, fewer when the speculator extends them.
+        self.num_output_steps = self.speculative_config.num_speculative_tokens
+        self.num_speculative_steps = self._num_draft_model_steps()
 
         self.scheduler_config = vllm_config.scheduler_config
         self.max_num_reqs = self.scheduler_config.max_num_seqs
@@ -226,7 +229,7 @@ class DraftModelSpeculator(BaseSpeculator):
         self.seeds = torch.zeros(self.max_num_reqs, dtype=torch.int64, device=device)
         self.draft_tokens = torch.zeros(
             self.max_num_reqs,
-            self.num_speculative_steps,
+            self.num_output_steps,
             dtype=torch.int64,
             device=device,
         )
@@ -268,6 +271,9 @@ class DraftModelSpeculator(BaseSpeculator):
         # Whether every draft attention builder can refresh its decode metadata
         # in place, so the refresh can be recorded in the draft CUDA graph.
         self.supports_decode_metadata_update = False
+
+    def _num_draft_model_steps(self) -> int:
+        return self.num_output_steps
 
     @property
     def max_model_len(self) -> int:
@@ -345,7 +351,7 @@ class DraftModelSpeculator(BaseSpeculator):
         dtype, fill = self.draft_logits_spec(self.vllm_config)
         self.draft_logits = DraftLogitsCache(
             self.max_num_reqs,
-            self.num_speculative_steps,
+            self.num_output_steps,
             self.vocab_size,
             dtype=dtype,
             fill=fill,

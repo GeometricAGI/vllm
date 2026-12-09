@@ -108,6 +108,8 @@ _QWEN3_OMNI_DSPARK_ARCHITECTURE = "Qwen3OmniDSparkModel"
 # See `SpeculatorConfig.supported_options`.
 _METHOD_SPECIFIC_OPTIONS = (
     "dspark_draft_topk",
+    "dspark_suffix_min_match",
+    "dspark_suffix_confidence",
     "draft_lm_head_quantization",
     "index_share_for_mtp_iteration",
     "xpress_topc",
@@ -691,6 +693,18 @@ class SpeculativeConfig:
     """For Qwen3 DSpark drafting, evaluate the Markov projection only for the
     top-k base-logit candidates. Requires draft tensor parallel size 1."""
 
+    dspark_suffix_min_match: int | None = Field(default=None, ge=1)
+    """For DSpark drafting, extend a request's drafts past the draft model's
+    block, up to `num_speculative_tokens`, by copying what followed the longest
+    earlier occurrence of the request's latest tokens in its own prompt and
+    output, when that occurrence matches at least this many tokens. Unset
+    disables the extension. Nothing is kept across requests."""
+
+    dspark_suffix_confidence: float | None = Field(default=None, gt=0, lt=1)
+    """For `dspark_suffix_min_match`, the acceptance probability adaptive
+    verification assumes for each copied draft, given the drafts before it.
+    Defaults to 0.9."""
+
     xpress_topc: int | None = Field(default=None, ge=0)
     """For XPress drafting, score each Jacobi pass only on the drafter's top-C
     base-logit candidates. 0 disables the narrowing and scores the full
@@ -753,6 +767,8 @@ class SpeculativeConfig:
             "enable_adaptive_verification",
             "draft_sample_method",
             "dspark_draft_topk",
+            "dspark_suffix_min_match",
+            "dspark_suffix_confidence",
             "xpress_topc",
             "fly_window_size",
             "fly_entropy_threshold",
