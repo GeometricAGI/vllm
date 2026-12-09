@@ -905,6 +905,16 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 "GDN deferred state commit: the MTP decode stores the state once "
                 "per step and replays accepted drafts"
             )
+        # Deferred commit touches only slot[0] and slot[1] of a request's state
+        # row, so the compact layout allocates just those two blocks.
+        self.gdn_compact_state = (
+            self.gdn_deferred_commit and envs.VLLM_GDN_DEFERRED_COMPACT_STATE
+        )
+        if self.gdn_compact_state:
+            logger.info_once(
+                "GDN compact state: 2 state blocks per request instead of %d",
+                self.num_spec + 1,
+            )
 
         compilation_config = get_current_vllm_config().compilation_config
         if prefix in compilation_config.static_forward_context:
@@ -935,6 +945,12 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec | None:
         spec = super().get_kv_cache_spec(vllm_config)
+        if getattr(self, "gdn_compact_state", False) and isinstance(spec, MambaSpec):
+            # slot[0] plus slot[1]; the GDN metadata builder points the other
+            # verify positions at the null block.
+            spec = replace(
+                spec, num_speculative_blocks=min(spec.num_speculative_blocks, 1)
+            )
         if not self._exports_checkpoints or not isinstance(spec, MambaSpec):
             return spec
         # FlashInfer emits states at one stride for the whole batch, the gcd of
@@ -2010,6 +2026,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 spec_state_indices_tensor[:num_spec],  # type: ignore[index]
                 num_accepted_tokens[:num_spec],  # type: ignore[index]
                 ssm_state,
+                in_place=self.gdn_compact_state,
             )
         if spec_sequence_masks is not None:
             core_attn_out_spec, last_recurrent_state = (
@@ -2028,7 +2045,11 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                         + 1  # type: ignore[attr-defined]
                     ],
                     ssm_state_indices=spec_state_indices_tensor,
-                    num_accepted_tokens=num_accepted_tokens,
+                    # Compact: the accepted state was materialized into slot[0],
+                    # which the kernel reads when given no accepted counts.
+                    num_accepted_tokens=(
+                        None if self.gdn_compact_state else num_accepted_tokens
+                    ),
                     use_qk_l2norm_in_kernel=True,
                 )
             )
