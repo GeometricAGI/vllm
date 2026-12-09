@@ -79,6 +79,6 @@ vllm serve <target-model> \
 - Copied drafts carry the acceptance estimate `dspark_suffix_confidence`. The slots after them, and every slot after the block of a request that isn't extended, carry `0`, so [adaptive verification](adaptive_verification.md) verifies only the slots worth their cost.
 - Every draft after the block gets a one-hot draft distribution, so probabilistic rejection sampling keeps the target's output distribution.
 
-Nothing is stored between steps or between requests, so a request's drafts depend only on its own tokens.
+No match or copied history is kept from one step to the next, or shared between requests, so a request's drafts depend only on its own tokens. Two small per-slot buffers do persist on the GPU and are overwritten each step: the number of tokens each request sampled, and the token id each draft slot's one-hot distribution currently marks.
 
 It needs `num_speculative_tokens` larger than the block, a checkpoint with a confidence head, and adaptive verification. It doesn't support `num_speculative_tokens_per_batch_size`, `dspark_draft_topk`, watermarking, batch-sharded draft sampling or a fused Markov sampler.
