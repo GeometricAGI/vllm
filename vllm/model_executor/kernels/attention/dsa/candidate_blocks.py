@@ -308,11 +308,13 @@ def _mask_candidates_strided_kernel(
     edge = tl.load(flags + row * (nblocks + 1) + nblocks)
     step = tl.num_programs(1) * TILE
     tile_start = tl.program_id(1) * TILE
-    # The shared kernel also sanitizes columns at or past `end`. Nothing reads
-    # them: every decode top-k backend (deep_select, persistent, cooperative,
-    # flashinfer, aiter, per_row) bounds its scan by the same row lengths.
-    # Stopping at `end` is what makes the cost track the live context rather
-    # than max_model_len.
+    # The shared kernel also sanitizes columns at or past `end`. No caller of
+    # this kernel reads them: the decode top-k backends it is used with
+    # (persistent, cooperative, flashinfer, aiter, per_row) bound their scan by
+    # the same row lengths. deep_select does not on a row holding a NaN, so its
+    # callers keep the shared kernel (see _decode_candidate_mask in
+    # sparse_attn_indexer.py). Stopping at `end` is what makes the cost track
+    # the live context rather than max_model_len.
     while tile_start < end:
         cols = tile_start + tl.arange(0, TILE)
         valid = (cols >= start) & (cols < end) & (cols < width)
