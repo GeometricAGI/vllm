@@ -89,10 +89,16 @@ def _normalize_messages(
         content = original_message.get("content")
         if isinstance(content, Iterator):
             original_message["content"] = list(content)
-        # Only top-level keys change here. Nested values stay shared with the
-        # caller; merge_tool_messages copies the one nested value it changes,
-        # a message's content_blocks list.
-        result.append(dict(original_message))
+        # Only top-level keys and tool call functions change here. Other nested
+        # values stay shared with the caller; merge_tool_messages copies the
+        # one it changes, a message's content_blocks list.
+        message = dict(original_message)
+        if tool_calls := message.get("tool_calls"):
+            message["tool_calls"] = [
+                {**tool_call, "function": dict(tool_call["function"])}
+                for tool_call in tool_calls
+            ]
+        result.append(message)
     image_idx = 0
     for message in result:
         for key in _ENCODER_KEYS:
