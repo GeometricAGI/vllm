@@ -13,6 +13,7 @@ from tkdsl import nvidia as tk  # noqa: F401
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import *  # noqa: F401,F403
 from vllm.model_executor.layers.fused_moe.experts import fused_humming_moe_tkdsl as _v2
+from vllm.model_executor.layers.fused_moe.experts import int3_moe_paths
 
 K1, N1 = 5120, 4608
 I2 = 2304
@@ -596,6 +597,7 @@ def apply(self, output, hidden_states, w1, w2, topk_weights, topk_ids, activatio
         osum = torch.empty(m, N2, dtype=torch.float32, device=dev)
         moe_decode_v3(x, topk_ids, topk_weights, w1, self.quant_config.w1_scale, w2, self.quant_config.w2_scale,
                       cnt, rows, act, nact, gu, inter, osum, output, xp, m, nexp, _clamp_limit(self))
+        int3_moe_paths.record("tkdsl-v3-decode", m)
         return
     _v2.apply(self, output, hidden_states, w1, w2, topk_weights, topk_ids, activation, global_num_experts,
               expert_map, a1q_scale, a2_scale, workspace13, workspace2, expert_tokens_meta,
