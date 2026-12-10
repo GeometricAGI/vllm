@@ -326,6 +326,9 @@ def maybe_init_gemm_rs(vllm_config: VllmConfig, use_sequence_parallel: bool) -> 
 
 
 class DeepseekV4DecoderLayer(nn.Module):
+    # Picks the attention class; a drafter that replaces the attention overrides it.
+    select_attn_cls = staticmethod(_select_dsv4_attn_cls)
+
     def __init__(
         self,
         vllm_config,
@@ -362,7 +365,7 @@ class DeepseekV4DecoderLayer(nn.Module):
                 )
 
         self.rms_norm_eps = config.rms_norm_eps
-        self.attn = _select_dsv4_attn_cls(vllm_config)(
+        self.attn = self.select_attn_cls(vllm_config)(
             vllm_config,
             prefix=f"{prefix}.attn",
             topk_indices_buffer=topk_indices_buffer,
