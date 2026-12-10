@@ -452,6 +452,12 @@ class RustFrontendProcessManager:
                 value = sys.float_info.max
             args_dict[key] = value
 
+        # VLLM_EXTRA_API_KEYS is GeometricAGI's; vllm-rs accepts a list of keys.
+        if envs.VLLM_EXTRA_API_KEYS:
+            from vllm.entrypoints.serve.middleware.register import api_keys
+
+            args_dict["api_key"] = api_keys(args)
+
         # `--log-level` and `--logging-config` default to
         # argparse.SUPPRESS, so get_non_default_args() never sees them;
         # cli/main.py has already merged them into `args.logging_config`.

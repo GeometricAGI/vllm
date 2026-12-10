@@ -880,6 +880,18 @@ def test_rust_frontend_receives_resolved_logging_config(
             {"VLLM_API_KEY": "env-key", "VLLM_MAX_TOKENIZE_TOKENS": "4096"},
             {"api_key": ["cli-key"], "max_tokenize_tokens": 10},
         ),
+        # The Rust frontend accepts VLLM_EXTRA_API_KEYS beside the main key, as
+        # the Python frontend does, so the engine key can be changed by overlap.
+        (
+            [],
+            {"VLLM_API_KEY": "env-key", "VLLM_EXTRA_API_KEYS": "next-key"},
+            {"api_key": ["env-key", "next-key"]},
+        ),
+        (
+            ["--api-key", "cli-key"],
+            {"VLLM_API_KEY": "env-key", "VLLM_EXTRA_API_KEYS": "next-key, cli-key"},
+            {"api_key": ["cli-key", "next-key"]},
+        ),
     ],
 )
 def test_rust_frontend_receives_resolved_env_settings(
@@ -893,7 +905,7 @@ def test_rust_frontend_receives_resolved_env_settings(
     from vllm.utils.argparse_utils import FlexibleArgumentParser
     from vllm.v1.utils import _RUST_FRONTEND_ENV_ARGS, RustFrontendProcessManager
 
-    for name in _RUST_FRONTEND_ENV_ARGS.values():
+    for name in [*_RUST_FRONTEND_ENV_ARGS.values(), "VLLM_EXTRA_API_KEYS"]:
         monkeypatch.delenv(name, raising=False)
     for name, value in env.items():
         monkeypatch.setenv(name, value)
