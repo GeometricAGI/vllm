@@ -171,9 +171,9 @@ def _make_layer(
     assert vllm_config.compilation_config.static_forward_context[prefix] is layer
     if kv_sharing_target is not None:
         return layer.to(device), None
-    kv_cache_spec = layer.get_kv_cache_spec(vllm_config)
-    assert kv_cache_spec is not None
-    return layer.to(device), kv_cache_spec
+    layer_config = layer.get_kv_cache_config(vllm_config)
+    assert layer_config is not None
+    return layer.to(device), layer_config.spec
 
 
 def _make_builder(monkeypatch, split: bool, vllm_config, kv_cache_spec, device):
