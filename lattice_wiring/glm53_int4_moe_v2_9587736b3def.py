@@ -26,10 +26,12 @@ TOKEN_COUNTS = (1, 8, 17, 48, 52, 56, 64, 88, 828, 1144, 4208, 8192)
 WEIGHTS = {1: 0.001, 8: 0.012, 17: 0.002, 48: 0.012, 52: 0.015, 56: 0.07, 64: 0.62, 88: 0.007, 828: 0.007,
            1144: 0.008, 4208: 0.003, 8192: 0.14}
 # Padded batches as the engine sends them: rows padded up to a CUDA-graph size get expert id -1 and weight 0
-# (VLLM_MOE_SKIP_PADDING, on by default); 60 real tokens replay the 64 graph, 35 the 40 graph, 25 the 32 graph;
-# capture warm-up runs batches that are all padding. (m, padded rows, weight). Plus m64i: 64 independently routed
+# (the grouped top-k router masks padding on CUDA); 60 real tokens replay the 64 graph, 35 the 40 graph, 25 the
+# 32 graph; capture warm-up runs batches that are all padding, at every captured size up to 8192, so the prefill
+# paths (m >= 512, and m >= 6144) see -1 ids too. (m, padded rows, weight). Plus m64i: 64 independently routed
 # tokens.
-PADDED = ((64, 4, 0.042), (40, 5, 0.01), (32, 7, 0.004), (1, 1, 0.0005), (64, 64, 0.0005))
+PADDED = ((64, 4, 0.042), (40, 5, 0.01), (32, 7, 0.004), (1, 1, 0.0005), (64, 64, 0.0005),
+          (1024, 24, 0.0005), (1024, 1024, 0.0005), (8192, 120, 0.0005), (8192, 8192, 0.0005))
 
 _CACHE = {}
 
@@ -318,7 +320,7 @@ TASK = ModuleTask(
     # every token routed independently and uniformly: little weight reuse, so a kernel tuned to skewed routing must
     # not regress here
     + (Case("m64i", {"m": 64, "independent": True}, weight=0.01),),
-    dev_cases=("m64", "m64p4", "m64i", "m8192", "m17"),
+    dev_cases=("m64", "m64p4", "m64i", "m8192", "m8192p120", "m17"),
     make_inputs=make_inputs,
     baseline=baseline,
     compare=compare,

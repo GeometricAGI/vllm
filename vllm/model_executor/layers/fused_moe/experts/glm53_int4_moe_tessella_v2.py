@@ -800,11 +800,11 @@ def pf__route_kernel(sh=7):
             es = []
             for u in range(pf_RU):
                 pu = ts.minimum(p + u * pf_RT, m8 - 1, dtype="u32")
-                es.append(ts.gmem.load("s32", ts.ops.mad_wide(pu, 4, ids)))
+                es.append(ts.gmem.load("u32", ts.ops.mad_wide(pu, 4, ids)))
             for u in range(pf_RU):
                 pu = p + u * pf_RT
                 if pu < m8:
-                    if es[u] >= 0:
+                    if es[u] < pf_E_:  # unsigned compare: padded ids (-1) are skipped
                         r = ts.shared.atomic(
                             cnt.smem_u32 + es[u] * 4, 1, dtype="u32", op="add"
                         )
@@ -840,12 +840,12 @@ def pf__route_kernel(sh=7):
             rs = []
             for u in range(pf_RU):
                 pu = ts.minimum(p + u * pf_RT, m8 - 1, dtype="u32")
-                es.append(ts.gmem.load("s32", ts.ops.mad_wide(pu, 4, ids)))
+                es.append(ts.gmem.load("u32", ts.ops.mad_wide(pu, 4, ids)))
                 rs.append(ts.gmem.load("u32", ts.ops.mad_wide(pos_off + pu, 4, meta)))
             for u in range(pf_RU):
                 pu = p + u * pf_RT
                 if pu < m8:
-                    if es[u] >= 0:
+                    if es[u] < pf_E_:  # unsigned compare: padded ids (-1) are skipped
                         o = ts.shared.load("u32", off.smem_u32 + es[u] * 4)
                         ts.gmem.store(
                             ts.ops.mad_wide(rp_off + o + rs[u], 4, meta),
@@ -1642,7 +1642,7 @@ def pf__reduce_kernel():
             c = i - t * (pf_HID // 8)
             acc = [ts.ops.constant(0.0, dtype="f32") for _ in range(8)]
             for j in range(pf_TOPK_):
-                e = ts.gmem.load("s32", ts.ops.mad_wide(t * pf_TOPK_ + j, 4, ids))
+                e = ts.gmem.load("u32", ts.ops.mad_wide(t * pf_TOPK_ + j, 4, ids))
                 wv = ts.gmem.load(
                     "u32",
                     ts.ops.mad_wide((t * pf_TOPK_ + j) * (pf_HID // 8) + c, 16, pairs),
@@ -1651,8 +1651,8 @@ def pf__reduce_kernel():
                 for q in range(4):
                     lo = ts.ops.bitcast(wv[q] << 16, "f32")
                     hi = ts.ops.bitcast(wv[q] & 0xFFFF0000, "f32")
-                    acc[2 * q] = acc[2 * q] + ts.ops.select(e >= 0, lo, 0.0)
-                    acc[2 * q + 1] = acc[2 * q + 1] + ts.ops.select(e >= 0, hi, 0.0)
+                    acc[2 * q] = acc[2 * q] + ts.ops.select(e < pf_E_, lo, 0.0)
+                    acc[2 * q + 1] = acc[2 * q + 1] + ts.ops.select(e < pf_E_, hi, 0.0)
             words = tuple(
                 ts.ops.pack((acc[2 * q], acc[2 * q + 1]), dtype="bf16")
                 for q in range(4)
